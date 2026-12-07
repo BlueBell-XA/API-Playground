@@ -7,7 +7,7 @@ const { join } = require('node:path');
 const { once } = require('node:events');
 const express = require('express');
 const RED = require('node-red');
-const { loadConfig } = require('./config');
+const { apiHttpOptions, loadConfig } = require('./config');
 const { createDispatcher } = require('./dispatcher');
 const { flows } = require('./dashboard');
 const { equal } = require('./http-utils');
@@ -18,6 +18,7 @@ const { version } = require('../package.json');
 async function main() {
     process.umask(0o077);
     const config = loadConfig();
+    config.dashboardToken = randomBytes(32).toString('hex');
     const store = openStore(config);
     store.recoverPending();
     store.prune(store.config());
@@ -30,11 +31,12 @@ async function main() {
     app.disable('x-powered-by');
     app.set('query parser', 'simple');
     const admin = http.createServer(app);
-    const api = http.createServer({ requestTimeout: 30000, headersTimeout: 10000 });
+    const api = http.createServer(apiHttpOptions);
+    api.on('checkContinue', (req, res) => api.emit('request', req, res));
     api.maxConnections = config.concurrent * 4;
     admin.maxConnections = 128;
     const dashboardCookie = 'playground_dashboard';
-    const dashboardToken = randomBytes(32).toString('hex');
+    const dashboardToken = config.dashboardToken;
     const credentials = Buffer.from(config.adminUser + ':' + config.adminPassword).toString('base64');
 
     function basic(req) {

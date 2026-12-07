@@ -14,19 +14,19 @@ as you save them.
 ## Deploy with Docker Compose
 
 Requires Docker Engine with the Compose plugin. The public image is
-`ghcr.io/bluebell-xa/api-playground». The example pins the release version.
+`ghcr.io/bluebell-xa/api-playground`. The example pins the release version.
 Use the same Compose configuration on Docker Desktop, a Docker host or a
 Compose-compatible NAS management interface.
 
-1. Save the YAML below as `compose.yaml» or download it from the release.
-2. Supply `ADMIN_USERNAME», `ADMIN_PASSWORD», `NODE_RED_CREDENTIAL_SECRET» and
-   `API_KEY» in an untracked `.env» file alongside it, or through the deployment
+1. Save the YAML below as `compose.yaml` or download it from the release.
+2. Supply `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `NODE_RED_CREDENTIAL_SECRET` and
+   `API_KEY` in an untracked `.env` file alongside it, or through the deployment
    interface. Enter your own values. Use a unique password with at least 12 printable
    non-space ASCII characters, a credential secret with at least 32 and an API
    key with at least 16. A password manager can generate each value.
-3. Run `docker compose up -d --wait». Open `http://localhost:1880/dashboard»
+3. Run `docker compose up -d --wait`. Open `http://localhost:1880/dashboard`
    and enter the administrator credentials at the browser prompt.
-4. The test API uses `http://localhost:8080/api/». Set `API_BIND» to a specific
+4. The test API uses `http://localhost:8080/api/`. Set `API_BIND` to a specific
    LAN interface address for a device on another host. Keep the admin bind on
    loopback unless you have a trusted HTTPS or VPN path.
 
@@ -35,7 +35,7 @@ Compose-compatible NAS management interface.
 name: api-playground
 services:
   app:
-    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.0.0}
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.0.1}
     init: true
     restart: unless-stopped
     read_only: true
@@ -57,6 +57,7 @@ services:
       MAX_STORED_FILE_BYTES: ${MAX_STORED_FILE_BYTES:-1073741824}
       MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-1048576}
       MAX_REQUESTS_PER_MINUTE: ${MAX_REQUESTS_PER_MINUTE:-1200}
+      MAX_ANONYMOUS_REQUESTS_PER_MINUTE: ${MAX_ANONYMOUS_REQUESTS_PER_MINUTE:-120}
       MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-48}
       MAX_PENDING_REQUESTS: ${MAX_PENDING_REQUESTS:-16}
       MAX_RESPONSE_DELAY_MS: ${MAX_RESPONSE_DELAY_MS:-30000}
@@ -66,7 +67,7 @@ services:
       - playground-data:/data
     networks: [origin, control]
   ingress:
-    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.0.0}
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.0.1}
     command: ["node", "src/ingress.js"]
     init: true
     restart: unless-stopped
@@ -74,9 +75,10 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     healthcheck:
-      test: ["CMD", "node", "-e", "require('node:net').connect(8080,'127.0.0.1').once('connect',function(){this.end()})"]
-      interval: 15s
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/health').then(r=>process.exitCode=r.ok?0:1,()=>process.exitCode=1)"]
+      interval: 5s
       timeout: 3s
+      retries: 2
     depends_on:
       app:
         condition: service_healthy
@@ -109,36 +111,61 @@ volumes:
 
 ### Cloudflare Tunnel
 
+For TrueNAS, Portainer or another graphical Compose interface, paste the
+[standalone tunnel stack](compose.tunnel.yaml) into the stack editor. It uses
+published images and starts cloudflared automatically. Set the variables in
+the stack editor or replace the interpolations with values supplied by your
+secret store. The same file works with
+`docker compose -f compose.tunnel.yaml up -d --wait`. Deploy one stack per
+installation.
+
+| Required variable | Validation |
+| --- | --- |
+| `ADMIN_USERNAME` | 1–512 ASCII letters, digits, or `_.@-`. |
+| `ADMIN_PASSWORD` | 12–512 printable, non-space ASCII characters. |
+| `NODE_RED_CREDENTIAL_SECRET` | 32–512 printable, non-space ASCII characters. Keep it across updates. |
+| `API_KEY` | 16–512 printable, non-space ASCII characters. Required with default API authentication. |
+| `CLOUDFLARE_TUNNEL_TOKEN` | Non-empty token from your remotely managed tunnel. Required by the standalone stack. |
+
 1. In your Cloudflare account, create a remotely managed Cloudflare Tunnel.
 2. Add a published application route for a hostname you control. Set the origin
-   service to `http://ingress:8080». Docker provides the service name.
-3. Set `CLOUDFLARE_TUNNEL_TOKEN» at runtime. Start with
-   `docker compose --profile tunnel up -d --wait».
-4. For that hostname, bypass caching for `/api/*» and avoid interactive
+   service to `http://ingress:8080`. Docker provides the service name.
+3. Set `CLOUDFLARE_TUNNEL_TOKEN` at runtime and deploy the standalone stack. For
+   the local example with an optional tunnel profile, use
+   `docker compose --profile tunnel up -d --wait`.
+4. For that hostname, bypass caching for `/api/*` and avoid interactive
    Cloudflare Access or browser challenge policies that device clients cannot
    satisfy. Keep API key authentication enabled and send the key over HTTPS.
 
-The `cloudflared» container shares only the edge network with the ingress.
-Ingress forwards validated `/api/» paths to the API listener. The
+The `cloudflared` container shares only the edge network with the ingress.
+Ingress forwards validated `/api/` paths to the API listener. The
 administration and dashboard WebSockets use a separate listener. Cloudflare
 controls its own timeout and upstream connection handling, so a dropped origin
 connection can appear as a proxy error to the device. Use a direct local
 connection when checking the exact transport outcome.
 
+For management from another computer, keep `ADMIN_BIND=127.0.0.1` and use SSH
+port forwarding, or put a trusted HTTPS reverse proxy in front of the
+administrator listener. If you choose direct LAN access, set `ADMIN_BIND` to
+the Docker host’s LAN interface address, restrict source hosts with the
+firewall and browse to `http://<nas-lan-address>:1880/dashboard` from the trusted
+computer. **HTTP Basic authentication is unencrypted over ordinary LAN HTTP.**
+The public Cloudflare hostname is for device traffic.
+
 ## Build a test API
 
 The first installation creates three ordinary persisted rules.
 
-- `GET /api/ping» returns `{"ok":true}».
-- `GET /api/heartbeat» returns `{"ok":true}».
-- `POST /api/heartbeat» returns `{"received":true}».
+- `GET /api/ping` returns `{"ok":true}`.
+- `GET /api/heartbeat` returns `{"ok":true}`.
+- `POST /api/heartbeat` returns `{"received":true}`.
 
 In **Endpoints**, select **New endpoint**, choose the method, enter the path and
 configure the response. Supported methods are GET, POST, PUT, PATCH, DELETE, HEAD
 and OPTIONS. Configure HEAD and OPTIONS explicitly. Higher priority matches
 first. Ties go to the oldest rule. Path, query, header and body conditions are
 ANDed. Query comparisons accept any occurrence of a repeated parameter. Use
-`:name» for a single decoded segment and final `*name» for one or more segments.
+`:name` for a single decoded segment and final `*name` for one or more segments.
 Use dot notation for JSON body fields. Exact body conditions accept UTF-8 or
 base64-encoded bytes. The test panel calls this installation's API origin and
 opens the captured exchange through Request History.
@@ -147,14 +174,18 @@ Response modes include JSON, text, XML, HTML, base64-defined raw bytes, full
 files, chunks, empty, sequential, randomised and manual responses. Response text
 is sent as entered, so malformed JSON is valid test configuration. Configure
 headers, status and content type separately. Node.js controls framing headers
-such as `Content-Length» and `Transfer-Encoding».
+such as `Content-Length` and `Transfer-Encoding`.
 
-Use `{{counter}}», `{{now}}», `{{id}}», `{{request.method}}»,
-`{{request.path}}», `{{params.name}}», `{{query.name}}», `{{headers.name}}»,
-`{{body.name}}», `{{vars.name}}» and `{{file.sha256}}». Prefix a reference
-with `json:» to insert a JSON-encoded value. For example,
-`{"path":{{json:request.path}},"request":{{json:id}}}». Templates read only the
+Use `{{counter}}`, `{{now}}`, `{{id}}`, `{{request.method}}`,
+`{{request.path}}`, `{{params.name}}`, `{{query.name}}`, `{{headers.name}}`,
+`{{body.name}}`, `{{vars.name}}` and `{{file.sha256}}`. Prefix a reference
+with `json:` to insert a JSON-encoded value. For example,
+`{"path":{{json:request.path}},"request":{{json:id}}}`. Templates read only the
 provided fields. Treat configured test variables as public response data.
+
+Rendering allows up to 1 MiB of UTF-8 template output, 4 KiB per response header
+value and 12 KiB of combined header names and values including framing overhead.
+An oversized rendered response returns HTTP 422.
 
 ### Requests and fault scenarios
 
@@ -164,6 +195,13 @@ switch between JSON, raw text and hexadecimal, or copy a redacted cURL command
 using a placeholder hostname. Export selected rows as JSON. Logs retain bounded
 payload previews, and the dashboard Settings page manages history retention
 and additional redacted field names.
+
+Setting the body preview limit to zero omits request and response payload
+previews from new history and pending entries and hides existing previews in
+the dashboard and exports. Older rows remain on disk until retention expires
+or history is cleared. Review exports and copied cURL before sharing. Field
+redaction and known-credential masking can miss sensitive information in
+unstructured text, arbitrary encodings and binary content.
 
 For a deterministic retry test, set a rule to return a file chunk. Enable fault
 injection, choose **corrupt** or **truncate**, set probability to 100% and
@@ -175,7 +213,7 @@ no-response mode holds the connection for a bounded time and then closes it.
 Truncation returns fewer bytes with the corresponding shorter content length.
 
 For response sequences, configure JSON step objects such as
-`[{"mode":"text","body":"first"},{"mode":"empty","status":204}]». Sequential
+`[{"mode":"text","body":"first"},{"mode":"empty","status":204}]`. Sequential
 responses cycle and can repeat each step. The queue delivers one configured
 response per subsequent match in order. Use **Pending Requests** to respond to a
 live connection in manual mode. Expired requests use the configured fallback.
@@ -193,22 +231,22 @@ file. Edit the rules on **Endpoints** to change their paths or delivery modes.
 
 Full-file GET and HEAD rules with status 200 support one byte range, including
 open-ended ranges and suffix ranges. Multipart, malformed and unsatisfiable
-ranges return 416 with `Content-Range: bytes */SIZE». Partial responses return
-206, `Content-Range», `Content-Length» and `Accept-Ranges: bytes».
+ranges return 416 with `Content-Range: bytes */SIZE`. Partial responses return
+206, `Content-Range`, `Content-Length` and `Accept-Ranges: bytes`.
 
 Chunk rules use either a zero-based index or a zero-based offset and positive
 length. Query parameter names are configurable, and the same names can refer to
 path parameters. The final chunk is shortened to the remaining bytes. Chunks
 can be requested repeatedly and in any order. Choose raw bytes, base64 text or a
-JSON wrapper. The file metadata object exposes `size», `sha256», `crc32»,
-`version», `chunkSize» and `chunkCount» in templates. Create only synthetic
+JSON wrapper. The file metadata object exposes `size`, `sha256`, `crc32`,
+`version`, `chunkSize` and `chunkCount` in templates. Create only synthetic
 fixtures when sharing configurations and logs.
 
 ### Example commands
 
-Set `API_ORIGIN» to your own base URL and `PLAYGROUND_API_KEY» to your deployment
+Set `API_ORIGIN` to your own base URL and `PLAYGROUND_API_KEY` to your deployment
 key. The following example assumes **Create distribution examples** was used.
-The custom JSON command assumes a GET rule at `/api/custom».
+The custom JSON command assumes a GET rule at `/api/custom`.
 
 ~~~sh
 API_ORIGIN=https://api.example.invalid
@@ -236,45 +274,56 @@ imported disabled. Endpoint configuration exports omit application settings,
 history, binaries and deployed secrets. Review response bodies before sharing
 because arbitrary free-form data cannot always be recognised as a credential.
 
-The named `playground-data» volume holds SQLite, uploaded files and Node-RED
+The named `playground-data` volume holds SQLite, uploaded files and Node-RED
 runtime state. Stop the Compose services before copying the full volume so the
 database and binary files represent the same point in time. Keep an independent
-backup before updating. Change `PLAYGROUND_IMAGE» to the new release version,
-then run `docker compose pull» and `docker compose up -d --wait». Never mount
-over `/opt/playground». For a bind mount, give the container's UID 1000 write
+backup before updating. Change `PLAYGROUND_IMAGE` to the new release version,
+then run `docker compose pull` and `docker compose up -d --wait`. Never mount
+over `/opt/playground`. For a bind mount, give the container's UID 1000 write
 permission. A single application instance must own a volume at a time.
 
 ## Runtime configuration
 
-- `ADMIN_USERNAME», `ADMIN_PASSWORD», `NODE_RED_CREDENTIAL_SECRET» and
-  `API_KEY» supply authentication. `API_AUTH_ENABLED» defaults to `true».
-  Set it explicitly to `false» to allow anonymous test endpoints by default.
+- `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `NODE_RED_CREDENTIAL_SECRET` and
+  `API_KEY` supply authentication. `API_AUTH_ENABLED` defaults to `true`.
+  Set it explicitly to `false` to allow anonymous test endpoints by default.
   An individual rule can inherit, require or waive the deployment API key.
-  Clients may use `X-API-Key» or `Authorization: Bearer …».
-- `PLAYGROUND_IMAGE», `ADMIN_BIND», `ADMIN_PORT», `API_BIND» and `API_PORT»
+  Clients may use `X-API-Key` or `Authorization: Bearer …`.
+- `PLAYGROUND_IMAGE`, `ADMIN_BIND`, `ADMIN_PORT`, `API_BIND` and `API_PORT`
   control Compose deployment. Default ports are 1880 and 8080 on loopback.
-  `TZ» changes container display time. Persisted request timestamps are UTC.
-- `LOG_RETENTION_DAYS», `LOG_MAX_ENTRIES» and `LOG_MAX_BODY_BYTES» default to
+  `TZ` changes container display time. Persisted request timestamps are UTC.
+- `LOG_RETENTION_DAYS`, `LOG_MAX_ENTRIES` and `LOG_MAX_BODY_BYTES` default to
   7 days, 5,000 records and 4,096 bytes per body preview.
-- `MAX_UPLOAD_BYTES», `MAX_STORED_FILE_BYTES» and `MAX_CHUNK_BYTES» default to
+- `MAX_UPLOAD_BYTES`, `MAX_STORED_FILE_BYTES` and `MAX_CHUNK_BYTES` default to
   32 MiB per upload, 1 GiB total files and 256 KiB per raw chunk.
-- `MAX_REQUEST_BYTES», `MAX_REQUESTS_PER_MINUTE» and `MAX_CONCURRENT_REQUESTS»
+- `MAX_REQUEST_BYTES`, `MAX_REQUESTS_PER_MINUTE` and `MAX_CONCURRENT_REQUESTS`
   default to 1 MiB, 1,200 requests per instance per minute and 48 concurrent API
-  requests. Requests rejected at the admission limit are excluded from history.
-- `MAX_PENDING_REQUESTS» and `MAX_RESPONSE_DELAY_MS» default to 16 requests
+  requests. With a configured API key, requests without valid credentials use a
+  separate allowance, `MAX_ANONYMOUS_REQUESTS_PER_MINUTE` (120 by default), and
+  can occupy one quarter of the concurrent budget, rounded down and bounded to
+  1–8 slots. Header and path checks precede body reads. An anonymous candidate
+  may require a body read to preserve endpoint priority. Ingress and origin
+  limit request headers to 16 KiB, allow 10 seconds for headers and 30 seconds
+  for request receipt. Forwarded IP headers have no authority over admission.
+  Requests rejected before admission are excluded from history.
+- `MAX_PENDING_REQUESTS` and `MAX_RESPONSE_DELAY_MS` default to 16 requests
   and 30,000 ms. Manual and no-response timeouts are configurable per rule up to
   120 seconds. Proxies may close earlier.
-- `CLOUDFLARE_TUNNEL_TOKEN» is required only for the `tunnel» profile.
-- For source runs, `DATA_DIR», `APP_ADMIN_PORT» and `APP_API_PORT» can override
-  `./data», 1880 and 8080. Leave the internal container ports at their defaults
+- `CLOUDFLARE_TUNNEL_TOKEN` is required for the standalone stack and for a
+  working tunnel in the optional `tunnel` profile.
+- For source runs, `DATA_DIR`, `APP_ADMIN_PORT` and `APP_API_PORT` can override
+  `./data`, 1880 and 8080. Leave the internal container ports at their defaults
   when using the supplied Compose file.
 
 ### Troubleshooting
 
-- **App exits immediately.** Check `docker compose logs app» for the variable
+- **App exits immediately.** Check `docker compose logs app` for the variable
   name or data-volume permission error. Startup does not print secret values.
 - **401 from API.** Check the API key, endpoint authentication and namespace.
   For dashboard 401s, use the administrator username and password.
+- **Ingress is unhealthy.** Check the application logs and health status.
+  The ingress-local probe checks the API origin and database and recovers
+  when the origin is ready again.
 - **404 for a known route.** Check the method, enabled state and all match conditions.
   A matching rule that references a deleted upload also returns 404.
 - **416 from binary downloads.** Verify the file size and request one range.
@@ -288,15 +337,18 @@ permission. A single application instance must own a volume at a time.
 Node-RED starts a bundled dispatcher flow and six FlowFuse Dashboard 2.0 pages.
 A dedicated Node.js HTTP server supplies the dispatcher with the original
 request and response streams. SQLite stores rules, counters, queues, settings,
-file metadata and redacted history. File content is streamed from a persistent
-volume. The runtime starts with telemetry and the Node-RED editor disabled.
+file metadata and redacted history. The dispatcher caches endpoint
+configuration up to 8 MiB of stored rule JSON and reads larger configurations
+from SQLite. Counters, queues and response sequences continue to use SQLite.
+File content is streamed from a persistent volume. The runtime starts with
+telemetry and the Node-RED editor disabled.
 See [security details](SECURITY.md) and [third-party notices](THIRD-PARTY.md).
 
-Use Node.js 24 and npm. Install with `npm ci», run the runtime tests with `npm
-test», then install Chromium with `npx playwright install chromium» and run
-`npm run test:browser». To test container packaging and volume replacement,
-run `docker build -t api-playground:local .» followed by
-`node scripts/container-test.mjs api-playground:local». The integration suite
+Use Node.js 24 and npm. Install with `npm ci`, run the runtime tests with `npm
+test`, then install Chromium with `npx playwright install chromium` and run
+`npm run test:browser`. To test container packaging and volume replacement,
+run `docker build -t api-playground:local .` followed by
+`node scripts/container-test.mjs api-playground:local`. The integration suite
 copies only the Compose configuration into its deployment directory.
 
 Distributed under the [MIT Licence](LICENSE).

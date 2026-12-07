@@ -24,7 +24,6 @@ function sendJSON(res, status, data) {
 
 async function body(req, limit) {
     if (Number(req.headers['content-length']) > limit) {
-        req.resume();
         throw new HttpError(413, 'Request body exceeds the limit');
     }
     const chunks = [];
@@ -32,7 +31,6 @@ async function body(req, limit) {
     for await (const chunk of req.iterator({ destroyOnReturn: false })) {
         size += chunk.length;
         if (size > limit) {
-            req.resume();
             throw new HttpError(413, 'Request body exceeds the limit');
         }
         chunks.push(chunk);
@@ -72,9 +70,20 @@ const hidden = '[REDACTED]';
 function redactor(extra, secrets) {
     const names = new Set(extra.map(name => name.toLowerCase()));
     const sensitive = name => sensitiveName.test(name) || names.has(name.toLowerCase());
+    const spellings = [...new Set(secrets.filter(Boolean).flatMap(secret => [
+        secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret),
+        Buffer.from(secret).toString('base64'), Buffer.from(secret).toString('base64url')
+    ]))].sort((a, b) => b.length - a.length);
+    const overlap = spellings[0]?.length ?? 0;
     function text(value) {
-        for (const secret of secrets) if (secret) value = value.replaceAll(secret, hidden);
-        return value.replace(/((?:"?[\w.-]*(?:password|passwd|secret|token|api[-_]?key|authorization|signature)[\w.-]*"?)[\s]*[:=][\s]*)(?:"(?:\\.|[^"\\])*"|[^&\s,;}\]]+)/gi, '$1' + hidden);
+        for (const secret of spellings) value = value.replaceAll(secret, hidden);
+        return value.replace(/(?<![\w.-])("?([\w.-]+)"?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|[^&\s,;}\]]+)/g,
+            (match, prefix, key) => sensitive(key) ? prefix + hidden : match);
+    }
+    function binary(bytes) {
+        let safe = bytes.toString('latin1');
+        for (const secret of spellings) safe = safe.replaceAll(secret, '*'.repeat(secret.length));
+        return Buffer.from(safe, 'latin1');
     }
     function value(input, depth = 0) {
         if (depth > 24) return '[Depth limit]';
@@ -87,41 +96,116 @@ function redactor(extra, secrets) {
         }
         return input;
     }
+    function sensitiveJSONField(raw) {
+        for (const token of raw.matchAll(/"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)/g)) {
+            const tail = raw.slice(token.index + token[0].length);
+            if (tail.trimStart().startsWith(':') && sensitive(parseJSON(token[0]) ?? token[0])) return true;
+        }
+        return false;
+    }
     function preview(bytes, contentType, limit, size = bytes.length) {
         if (!bytes.length || !limit) return { format: 'text', data: '', truncated: size > 0 };
         const truncated = size > limit;
         if (/(?:^text\/|json|xml|x-www-form-urlencoded)/i.test(contentType || '')) {
             const raw = bytes.toString('utf8');
-            let data = text(raw);
+            let data;
             if (/json/i.test(contentType)) {
                 const parsed = parseJSON(raw);
                 if (parsed !== undefined) data = JSON.stringify(value(parsed));
-                else if (truncated || names.size) data = '[Preview omitted: unparseable JSON]';
+                else if (!truncated && !names.size && !sensitiveJSONField(raw)) data = text(raw);
+                else data = '[Preview omitted: unparseable JSON]';
             } else if (/x-www-form-urlencoded/i.test(contentType)) {
-                data = new URLSearchParams(value(Object.fromEntries(new URLSearchParams(raw)))).toString();
-            } else if (/xml/i.test(contentType)) {
+                data = new URLSearchParams([...new URLSearchParams(raw)].map(([key, item]) =>
+                    [text(key), sensitive(key) ? hidden : text(item)])).toString();
+            } else {
+                data = text(raw);
+            }
+            if (/xml/i.test(contentType)) {
                 data = data.replace(/<([\w:.-]+)(?:\s[^>]*)?>([^<]*)<\/\1\s*>/g, (all, key) =>
                     sensitive(key) ? '<' + key + '>' + hidden + '</' + key + '>' : all);
             }
-            return { format: 'text', data: Buffer.from(data).subarray(0, limit).toString('utf8'), truncated: truncated || Buffer.byteLength(data) > limit };
+            const encoded = Buffer.from(data);
+            let end = Math.min(limit, encoded.length);
+            while ((encoded[end] & 0xc0) === 0x80) end--;
+            return { format: 'text', data: encoded.toString('utf8', 0, end), truncated: truncated || encoded.length > end };
         }
-        const safe = text(bytes.toString('latin1'));
-        return { format: 'hex', data: Buffer.from(safe, 'latin1').subarray(0, limit).toString('hex'), truncated };
+        return { format: 'hex', data: binary(bytes.subarray(0, limit + overlap)).subarray(0, limit).toString('hex'), truncated };
     }
-    return { value, preview };
+    return { value, preview, binary, overlap };
 }
 
-function render(template, context, header) {
-    const result = template.replace(/\{\{\s*(json:)?([\w.-]+)\s*\}\}/g, (_, json, key) => {
-        const item = lookup(context, key);
-        if (json) return JSON.stringify(item ?? null);
-        return item === undefined || item === null ? '' : typeof item === 'object' ? JSON.stringify(item) : String(item);
-    });
-    if (Buffer.byteLength(result) > 1024 ** 2) throw new HttpError(422, 'Response template exceeds the size limit');
+function deploymentRedactor(settings, config) {
+    const basic = Buffer.from(config.adminUser + ':' + config.adminPassword).toString('base64');
+    return redactor(settings.redacted, [config.apiKey, config.adminPassword, config.credentialSecret, basic, config.dashboardToken]);
+}
+
+const responseHeaderBytes = 12 * 1024;
+const headerBytes = (name, value) => Buffer.byteLength(name) + Buffer.byteLength(String(value)) + 4;
+
+function render(template, context, header, remaining = Infinity) {
+    const limit = Math.min(remaining, header ? 4096 : 1024 ** 2);
+    const pieces = [];
+    let size = 0;
+    let highSurrogate = '';
+    function append(piece) {
+        if (size + piece.length > limit) throw new HttpError(422, 'Response template exceeds the size limit');
+        // Count a surrogate pair once even if its halves come from separate substitutions.
+        piece = highSurrogate + piece;
+        highSurrogate = /[\uD800-\uDBFF]$/.test(piece) ? piece.slice(-1) : '';
+        if (highSurrogate) piece = piece.slice(0, -1);
+        size += Buffer.byteLength(piece);
+        if (size + (highSurrogate ? 3 : 0) > limit) throw new HttpError(422, 'Response template exceeds the size limit');
+        if (piece) pieces.push(piece);
+    }
+    function json(item) {
+        if (typeof item === 'string') {
+            append('"');
+            for (let offset = 0; offset < item.length;) {
+                let end = Math.min(offset + 1024, item.length);
+                if (item.charCodeAt(end - 1) >= 0xd800 && item.charCodeAt(end - 1) <= 0xdbff &&
+                    item.charCodeAt(end) >= 0xdc00 && item.charCodeAt(end) <= 0xdfff) end++;
+                append(JSON.stringify(item.slice(offset, end)).slice(1, -1));
+                offset = end;
+            }
+            append('"');
+        } else if (Array.isArray(item)) {
+            append('[');
+            for (let i = 0; i < item.length; i++) {
+                if (i) append(',');
+                json(item[i] ?? null);
+            }
+            append(']');
+        } else if (item && typeof item === 'object') {
+            append('{');
+            let first = true;
+            for (const key of Object.keys(item)) {
+                if (item[key] === undefined) continue;
+                if (!first) append(',');
+                first = false;
+                json(key);
+                append(':');
+                json(item[key]);
+            }
+            append('}');
+        } else {
+            append(JSON.stringify(item));
+        }
+    }
+    let offset = 0;
+    for (const match of template.matchAll(/\{\{\s*(json:)?([\w.-]+)\s*\}\}/g)) {
+        append(template.slice(offset, match.index));
+        offset = match.index + match[0].length;
+        const item = lookup(context, match[2]);
+        if (match[1] || (item && typeof item === 'object')) json(item ?? null);
+        else if (item !== undefined && item !== null) append(String(item));
+    }
+    append(template.slice(offset));
+    pieces.push(highSurrogate);
+    const result = pieces.join('');
     if (header) {
         try { validateHeaderValue(header, result); } catch { throw new HttpError(422, 'Invalid rendered response header'); }
     }
     return result;
 }
 
-module.exports = { HttpError, body, equal, lookup, parseJSON, parseTarget, redactor, render, sendJSON };
+module.exports = { HttpError, body, deploymentRedactor, equal, headerBytes, lookup, parseJSON, parseTarget, render, responseHeaderBytes, sendJSON };

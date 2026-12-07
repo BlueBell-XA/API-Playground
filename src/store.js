@@ -9,6 +9,8 @@ const encode = JSON.stringify;
 const decode = JSON.parse;
 const rowEndpoint = row => row && { ...decode(row.data), id: row.id, hits: row.hits, sequence: row.sequence };
 const rowFile = row => row && { ...decode(row.data), id: row.id, size: row.size };
+const ruleOrder = " ORDER BY CAST(json_extract(data,'$.priority') AS INTEGER) DESC, id";
+const ruleCacheBytes = 8 * 1024 ** 2;
 
 function openStore(config) {
     mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
@@ -16,6 +18,7 @@ function openStore(config) {
     mkdirSync(filesDir, { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(join(config.dataDir, 'playground.sqlite'), { timeout: 5000 });
     db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;');
+    let cachedRules;
 
     function transaction(operation) {
         db.exec('BEGIN IMMEDIATE');
@@ -25,6 +28,7 @@ function openStore(config) {
             return result;
         } catch (error) {
             db.exec('ROLLBACK');
+            cachedRules = undefined;
             throw error;
         }
     }
@@ -47,6 +51,26 @@ function openStore(config) {
     const query = (sql, ...args) => db.prepare(sql).all(...args);
     const run = (sql, ...args) => db.prepare(sql).run(...args);
     const get = (sql, ...args) => db.prepare(sql).get(...args);
+    function writeRules(sql, ...args) {
+        const result = run(sql, ...args);
+        cachedRules = undefined;
+        return result;
+    }
+    function* rules(method) {
+        if (cachedRules === undefined) {
+            const { bytes } = get('SELECT COALESCE(SUM(octet_length(data)),0) AS bytes FROM endpoints');
+            // Stream matching rows from SQLite when the decoded cache would be too large.
+            cachedRules = bytes <= ruleCacheBytes
+                ? query('SELECT id,data FROM endpoints' + ruleOrder).map(rowEndpoint)
+                : null;
+        }
+        if (cachedRules) {
+            for (const rule of cachedRules) if (rule.enabled && rule.method === method) yield rule;
+        } else {
+            const statement = db.prepare("SELECT id,data FROM endpoints WHERE json_extract(data,'$.enabled')=1 AND json_extract(data,'$.method')=?" + ruleOrder);
+            for (const row of statement.iterate(method)) yield rowEndpoint(row);
+        }
+    }
     for (const name of readdirSync(filesDir)) {
         const id = name.replace(/\.part$/, '');
         if (uuid.test(id) && (id !== name || !get('SELECT id FROM files WHERE id=?', id))) unlinkSync(join(filesDir, name));
@@ -55,6 +79,7 @@ function openStore(config) {
     return {
         transaction, filePath,
         close: () => db.close(),
+        ready: () => get('SELECT 1 AS ready').ready === 1,
         config: () => {
             const { value } = get("SELECT value FROM settings WHERE key='application'") ?? {};
             const saved = value ? decode(value) : {};
@@ -65,13 +90,14 @@ function openStore(config) {
             return current;
         },
         saveSettings: value => run("INSERT INTO settings VALUES ('application', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", encode(value)),
-        endpoints: () => query("SELECT * FROM endpoints ORDER BY CAST(json_extract(data,'$.priority') AS INTEGER) DESC, id").map(rowEndpoint),
+        endpoints: () => query('SELECT * FROM endpoints' + ruleOrder).map(rowEndpoint),
+        rules,
         endpoint: id => rowEndpoint(get('SELECT * FROM endpoints WHERE id=?', id)),
-        create: value => run('INSERT INTO endpoints(data) VALUES (?)', encode(value)).lastInsertRowid,
-        update: (id, value) => run('UPDATE endpoints SET data=?, sequence=0 WHERE id=?', encode(value), id).changes,
+        create: value => writeRules('INSERT INTO endpoints(data) VALUES (?)', encode(value)).lastInsertRowid,
+        update: (id, value) => writeRules('UPDATE endpoints SET data=?, sequence=0 WHERE id=?', encode(value), id).changes,
         reset: id => run('UPDATE endpoints SET hits=0, sequence=0 WHERE id=?', id).changes,
-        deleteEndpoint: id => run('DELETE FROM endpoints WHERE id=?', id).changes,
-        clearEndpoints: () => run('DELETE FROM endpoints'),
+        deleteEndpoint: id => writeRules('DELETE FROM endpoints WHERE id=?', id).changes,
+        clearEndpoints: () => writeRules('DELETE FROM endpoints'),
         queue: (id, value) => run('INSERT INTO queued(endpoint_id,data) VALUES (?,?)', id, encode(value)),
         queued: id => query('SELECT id,data FROM queued WHERE endpoint_id=? ORDER BY id', id).map(row => ({ id: row.id, response: decode(row.data) })),
         cancelQueued: (id, item) => run('DELETE FROM queued WHERE endpoint_id=? AND id=?', id, item).changes,

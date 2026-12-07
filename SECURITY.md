@@ -10,17 +10,30 @@ The supplied Compose file binds both published ports to loopback by default.
   with access to the host, container runtime or persistent volume as privileged.
 - API authentication is enabled by default. Use a dedicated test key and HTTPS
   over the optional tunnel. Configure an anonymous endpoint deliberately.
+  With a deployment key, requests lacking valid credentials use an independent
+  rate allowance and a smaller concurrency share. These are per-instance
+  limits. Forwarded IP headers are treated as untrusted request data.
 - Ingress accepts only validated paths below the literal `/api/` namespace.
-  The edge network has no direct access to the administration listener.
+  The edge network has no direct access to the administration listener. The
+  ingress probes origin readiness on a loopback-only health listener.
 - File uploads are written under generated identifiers. Byte ranges and chunk
   offsets are bounded. The image runs as a non-root user with a read-only root
   filesystem in the supplied Compose deployment.
 - Logs redact recognised secrets, credentials and configurable field names.
-  Unstructured data can contain secrets that semantic redaction cannot identify.
-  Disable payload previews or remove them before exporting if clients may send
-  sensitive material. Limit who can read the persistent volume and its backups.
+  Binary previews mask known credential representations but arbitrary
+  encodings, unstructured text and binary data may still carry secrets.
+  Disable payload previews when clients could send sensitive content, clear
+  existing history if necessary and review exports and copied cURL commands
+  before sharing. Limit access to the volume and backups.
 - The application does not fetch configured URLs or send telemetry. The optional
   Cloudflare service necessarily relays device-facing traffic through Cloudflare.
+
+Release checks scan runtime images for secrets and report all high and critical
+image findings. Fixable findings in those severities block publication.
+The npm audit gate allows high-severity `tar` advisories solely in Node-RED’s
+bundled npm CLI tree, which is removed from the runtime image and checked for
+absence in container integration tests. That tooling still exists in source
+installs. Review the release workflow’s image scan results for unfixed findings.
 
 Report a suspected vulnerability privately through the repository's GitHub
 security reporting interface, if available, or via a private channel with the

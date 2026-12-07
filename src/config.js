@@ -17,6 +17,8 @@ function integer(value, name, min, max) {
     return value;
 }
 
+const apiHttpOptions = { requestTimeout: 30000, headersTimeout: 10000, connectionsCheckingInterval: 1000, keepAliveTimeout: 5000, maxHeaderSize: 16384 };
+
 function loadConfig(env = process.env) {
     function number(name, fallback, min, max) {
         return integer(env[name] === undefined ? fallback : Number(env[name]), name, min, max);
@@ -43,6 +45,7 @@ function loadConfig(env = process.env) {
         delayLimit: number('MAX_RESPONSE_DELAY_MS', 30000, 0, 120000),
         concurrent: number('MAX_CONCURRENT_REQUESTS', 48, 2, 256),
         rateLimit: number('MAX_REQUESTS_PER_MINUTE', 1200, 1, 60000),
+        anonymousRateLimit: number('MAX_ANONYMOUS_REQUESTS_PER_MINUTE', 120, 1, 60000),
         maxFiles: number('MAX_STORED_FILE_BYTES', 1024 ** 3, 1, 1024 ** 4),
         dataDir: resolve(env.DATA_DIR || './data'),
         defaults: { redacted: [], variables: {} }
@@ -54,4 +57,4 @@ function loadConfig(env = process.env) {
     return config;
 }
 
-module.exports = { integer, loadConfig, settingsSpec };
+module.exports = { apiHttpOptions, integer, loadConfig, settingsSpec };

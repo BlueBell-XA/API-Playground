@@ -35,11 +35,23 @@ test('manages rules, captures traffic, distributes binary and responds manually 
     await page.getByRole('button', { name: 'Send GET', exact: true }).click();
     await expect(page.getByText('Test request completed', { exact: true })).toBeVisible();
 
+    const markup = '<em data-synthetic="true">Test content</em>';
+    const query = new URLSearchParams({ note: markup, password: 'synthetic-secret' });
+    await request.get(api + path + '?' + query, { headers: credentials });
     await page.goto('/dashboard/history');
     await page.getByLabel('Search', { exact: true }).fill(path);
     await page.getByRole('button', { name: 'Apply filters' }).click();
     await page.getByRole('button', { name: 'GET ' + path }).first().click();
     await expect(page.getByText('[REDACTED]', { exact: false }).first()).toBeVisible();
+    await expect(page.locator('pre').filter({ hasText: 'Test content' })).toContainText('<em');
+    await expect(page.locator('main.pg [data-synthetic]')).toHaveCount(0);
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.getByRole('button', { name: 'Copy cURL' }).click();
+    await expect(page.getByText(/Redacted cURL copied/)).toBeVisible();
+    const curl = await page.evaluate(() => navigator.clipboard.readText());
+    expect(curl).toContain('api.example.invalid');
+    expect(curl).not.toContain(key);
+    expect(curl).not.toContain('synthetic-secret');
     await page.getByLabel('Direction').selectOption('response');
     await expect(page.locator('pre').last()).toContainText('"ok": true');
 

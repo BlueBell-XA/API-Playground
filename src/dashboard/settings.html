@@ -18,6 +18,7 @@
     <section class="pg-card">
       <h2>Endpoint configurations <span class="pg-muted">· Schema 1</span></h2>
       <div class="pg-actions"><button :disabled="busy" @click="exportConfig">Export JSON</button><button :disabled="busy" @click="restore">Restore heartbeat and ping examples</button></div>
+      <p class="pg-muted">Review exported configurations before sharing. Response bodies and matching conditions can contain sensitive information. Redacted rules may need editing after import.</p>
       <form @submit.prevent="inspect">
         <label>Import JSON<input type="file" accept=".json,application/json" @change="readConfig"></label>
         <div class="pg-grid">

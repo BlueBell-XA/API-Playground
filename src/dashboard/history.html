@@ -2,6 +2,7 @@
   <main class="pg">
     <header class="pg-head"><div><h1>Request History</h1><p>Inspect incoming requests, responses and delivery outcomes.</p></div><label class="check"><input v-model="following" type="checkbox"> Live feed</label></header>
     <p v-if="error" class="pg-message pg-error" role="alert">{{ error }}</p><p v-if="notice" class="pg-message" role="status">{{ notice }}</p>
+    <p class="pg-muted">Review exports and copied cURL commands before sharing. Free-form text and binary previews can contain sensitive information.</p>
     <form class="pg-card" @submit.prevent="apply">
       <div class="pg-grid">
         <label>Search<input type="search" v-model="filters.search" placeholder="Path, headers, or body"></label>

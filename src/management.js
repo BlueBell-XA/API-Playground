@@ -2,13 +2,57 @@
 
 const { unlink } = require('node:fs/promises');
 const { integer } = require('./config');
-const { HttpError, body, parseJSON, parseTarget, redactor, sendJSON } = require('./http-utils');
+const { HttpError, body, deploymentRedactor, parseJSON, parseTarget, sendJSON } = require('./http-utils');
 const { download, metadata, upload } = require('./files');
 const { check, choice, distribution, endpoint, examples, fileRefs, object, response, settings, uuid } = require('./model');
 
 const endpointLimit = 500;
 const jsonLimit = 4 * 1024 ** 2;
 const key = rule => JSON.stringify([rule.method, rule.path, rule.name]);
+const privacyWarning = 'Review before sharing: free-form text and binary data can contain sensitive information.';
+
+function safeHistory(entry, scrub, limit) {
+    const result = scrub.value(entry);
+    if (entry.queryPairs) result.queryPairs = entry.queryPairs.flatMap(([name, value]) => Object.entries(scrub.value({ [name]: value })));
+    for (const side of ['request', 'response']) {
+        const key = side + 'Body';
+        const preview = entry[key];
+        delete result[key];
+        if (!preview || !limit) continue;
+        const binary = preview.format === 'hex';
+        const bytes = Buffer.from(preview.data, binary ? 'hex' : 'utf8');
+        const type = binary ? 'application/octet-stream' : (side === 'request' ? entry.requestType : entry.responseHeaders?.['content-type']) || 'text/plain';
+        const value = scrub.preview(bytes, type, limit);
+        result[key] = { ...value, truncated: preview.truncated || value.truncated };
+    }
+    return result;
+}
+
+function safeRule(rule, scrub) {
+    function safeResponse(reply) {
+        const response = scrub.value(reply);
+        if (reply.mode === 'binary') response.body = scrub.binary(Buffer.from(reply.body, 'base64')).toString('base64');
+        else if (reply.mode === 'json') {
+            const parsed = parseJSON(reply.body);
+            if (parsed !== undefined) {
+                const safe = JSON.stringify(scrub.value(parsed));
+                response.body = JSON.stringify(parsed) === safe ? reply.body : safe;
+            }
+        }
+        if (reply.steps) response.steps = reply.steps.map(safeResponse);
+        if (reply.fallback) response.fallback = safeResponse(reply.fallback);
+        return response;
+    }
+    const result = scrub.value(rule);
+    result.response = safeResponse(rule.response);
+    if (rule.match.rawBase64 !== undefined) result.match.rawBase64 = scrub.binary(Buffer.from(rule.match.rawBase64, 'base64')).toString('base64');
+    const raw = parseJSON(rule.match.raw);
+    if (raw !== undefined) {
+        const safe = JSON.stringify(scrub.value(raw));
+        result.match.raw = JSON.stringify(raw) === safe ? rule.match.raw : safe;
+    }
+    return result;
+}
 
 function management(app, store, dispatcher, config, version) {
     let uploading = false;
@@ -19,6 +63,7 @@ function management(app, store, dispatcher, config, version) {
         } catch (error) {
             if (res.headersSent) { res.destroy(); return; }
             const known = error instanceof HttpError;
+            if (error.status === 413) res.setHeader('connection', 'close');
             const safe = known || error.code === undefined || error.code === 'ERR_INVALID_CHAR' || error.code === 'ERR_INVALID_HTTP_TOKEN';
             if (!safe) console.error('Management operation failed');
             sendJSON(res, known ? error.status : safe ? 400 : 500, { error: safe ? error.message : 'Internal error' });
@@ -27,6 +72,12 @@ function management(app, store, dispatcher, config, version) {
     async function json(req) {
         if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) throw new HttpError(415, 'Expected application/json');
         return object(parseJSON((await body(req, jsonLimit)).toString()), 'Request');
+    }
+    const scrubber = () => deploymentRedactor(store.config(), config);
+    function cleanEntries(entries) {
+        const settings = store.config();
+        const scrub = deploymentRedactor(settings, config);
+        return entries.map(entry => safeHistory(entry, scrub, settings.logBodyBytes));
     }
     const getEndpoint = req => {
         const item = store.endpoint(Number(req.params.id));
@@ -51,7 +102,7 @@ function management(app, store, dispatcher, config, version) {
         status: 'Ready', ...store.totals(), storageBytes: store.used(),
         activeEndpoints: store.endpoints().filter(item => item.enabled).length,
         uploadedFiles: store.files().length, pending: dispatcher.pending().length,
-        recent: store.history({ limit: 12 }), traffic: store.traffic()
+        recent: scrubber().value(store.history({ limit: 12 })), traffic: store.traffic()
     }));
     route('get', '/endpoints', () => store.endpoints());
     route('post', '/endpoints', async req => {
@@ -110,7 +161,7 @@ function management(app, store, dispatcher, config, version) {
             body: ['GET', 'HEAD'].includes(method) ? undefined : input.body
         }).catch(() => { throw new HttpError(502, 'The test request disconnected or timed out'); });
         await result.body?.cancel();
-        const scrub = redactor(store.config().redacted, [config.apiKey, config.adminPassword, config.credentialSecret]);
+        const scrub = scrubber();
         return { status: result.status, headers: scrub.value(Object.fromEntries(result.headers)) };
     });
     route('get', '/history', req => {
@@ -121,20 +172,21 @@ function management(app, store, dispatcher, config, version) {
                 query[name] = req.query[name];
             }
         }
-        return store.history(query);
+        return scrubber().value(store.history(query));
     });
     route('get', '/history/:id', req => {
         const item = store.log(req.params.id);
         if (!item) throw new HttpError(404, 'History item not found');
-        return item;
+        return cleanEntries([item])[0];
     });
-    route('post', '/history/export', async req => {
+    route('post', '/history/export', async (req, res) => {
         const { ids } = await json(req);
         check(Array.isArray(ids) && ids.length <= 100 && ids.every(id => typeof id === 'string' && uuid.test(id)), 'Select up to 100 history entries');
-        return ids.map(id => store.log(id)).filter(Boolean);
+        res.setHeader('x-playground-export-warning', privacyWarning);
+        return cleanEntries(ids.map(id => store.log(id)).filter(Boolean));
     });
     route('delete', '/history', () => { store.clearHistory(); return { ok: true }; });
-    route('get', '/pending', () => dispatcher.pending());
+    route('get', '/pending', () => cleanEntries(dispatcher.pending()));
     route('post', '/pending/:id', async req => {
         const reply = response(await json(req), config, 2);
         ensureRefs(reply);
@@ -201,11 +253,12 @@ function management(app, store, dispatcher, config, version) {
         check(typeof fileId === 'string' && uuid.test(fileId) && store.file(fileId), 'Select an uploaded file');
         return restore(distribution(fileId));
     });
-    route('get', '/config', () => {
-        const scrub = redactor(store.config().redacted, [config.apiKey, config.adminPassword, config.credentialSecret]);
+    route('get', '/config', (req, res) => {
+        const scrub = scrubber();
+        res.setHeader('x-playground-export-warning', privacyWarning);
         return {
             schemaVersion: 1,
-            endpoints: store.endpoints().map(({ id, hits, sequence, ...item }) => scrub.value(item))
+            endpoints: store.endpoints().map(({ id, hits, sequence, ...item }) => safeRule(item, scrub))
         };
     });
     route('post', '/config/import', async req => {

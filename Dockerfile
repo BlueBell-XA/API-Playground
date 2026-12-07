@@ -16,7 +16,7 @@ LABEL org.opencontainers.image.title="API Playground" \
       org.opencontainers.image.description="Self-hosted API test endpoint and binary delivery console" \
       org.opencontainers.image.source="https://github.com/BlueBell-XA/API-Playground" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.version="1.0.0" \
+      org.opencontainers.image.version="1.0.1" \
       org.opencontainers.image.revision=$BUILD_REVISION
 ENV NODE_ENV=production DATA_DIR=/data PLAYGROUND_BUILD=$BUILD_REVISION
 WORKDIR /opt/playground

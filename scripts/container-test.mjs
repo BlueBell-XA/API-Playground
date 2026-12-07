@@ -7,12 +7,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const image = process.argv[2];
+const previousImage = process.argv[3];
 if (!image) throw new Error('Pass the image reference to test');
 const project = 'playground-test-' + randomBytes(5).toString('hex');
 const token = () => randomBytes(24).toString('hex');
 const directory = await mkdtemp(join(tmpdir(), 'playground-deployment-'));
-const composeFile = join(directory, 'compose.yaml');
-await copyFile(new URL('../compose.yaml', import.meta.url), composeFile);
+const composeFile = join(directory, 'compose.tunnel.yaml');
+const profileFile = join(directory, 'compose.yaml');
+await Promise.all([
+    copyFile(new URL('../compose.tunnel.yaml', import.meta.url), composeFile),
+    copyFile(new URL('../compose.yaml', import.meta.url), profileFile)
+]);
 const env = {
     ...process.env,
     PLAYGROUND_IMAGE: image,
@@ -20,6 +25,7 @@ const env = {
     ADMIN_PASSWORD: token(),
     NODE_RED_CREDENTIAL_SECRET: token(),
     API_KEY: token(),
+    CLOUDFLARE_TUNNEL_TOKEN: token(),
     ADMIN_PORT: process.env.TEST_ADMIN_PORT || '28880',
     API_PORT: process.env.TEST_API_PORT || '28881',
     API_AUTH_ENABLED: 'true',
@@ -28,10 +34,12 @@ const env = {
 const basic = 'Basic ' + Buffer.from(env.ADMIN_USERNAME + ':' + env.ADMIN_PASSWORD).toString('base64');
 const baseAdmin = 'http://127.0.0.1:' + env.ADMIN_PORT;
 const baseApi = 'http://127.0.0.1:' + env.API_PORT;
+const upgradeBytes = Buffer.from([4, 0, 255, 8, 32, 109]);
 let stage = 'initial startup';
-const compose = (...args) => execFileSync('docker', ['compose', '-p', project, '-f', composeFile, ...args], {
-    env, cwd: directory, encoding: 'utf8', timeout: 150000
+const composeCommand = (file, vars, ...args) => execFileSync('docker', ['compose', '-p', project, '-f', file, ...args], {
+    env: vars, cwd: directory, encoding: 'utf8', timeout: 150000
 }).trim();
+const compose = (...args) => composeCommand(composeFile, env, ...args);
 const docker = (...args) => execFileSync('docker', args, { env, cwd: directory, encoding: 'utf8', timeout: 20000 }).trim();
 const request = (path, options = {}) => fetch(baseApi + path, {
     ...options, headers: { connection: 'close', 'x-api-key': env.API_KEY, ...options.headers }, signal: AbortSignal.timeout(5000)
@@ -46,8 +54,44 @@ async function manage(path, method = 'GET', body, headers = {}) {
     return payload;
 }
 
+async function health(container, expected) {
+    const end = Date.now() + 35000;
+    while (Date.now() < end) {
+        if (docker('inspect', '--format', '{{.State.Health.Status}}', container) === expected) return;
+        await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    throw new Error('Timed out waiting for ingress to become ' + expected);
+}
+
 try {
-    compose('up', '-d', '--wait', '--wait-timeout', '90', '--pull', 'never');
+    stage = 'standalone Compose validation';
+    const model = JSON.parse(compose('config', '--format', 'json'));
+    const profile = JSON.parse(composeCommand(profileFile, env, '--profile', 'tunnel', 'config', '--format', 'json'));
+    assert.deepEqual(profile.services.cloudflared.profiles, ['tunnel']);
+    delete profile.services.cloudflared.profiles;
+    assert.deepEqual(model, profile);
+    assert.deepEqual(compose('config', '--services').split(/\r?\n/).sort(), ['app', 'cloudflared', 'ingress']);
+    assert.throws(() => composeCommand(composeFile, { ...env, CLOUDFLARE_TUNNEL_TOKEN: '' }, 'config', '--quiet'), /Set CLOUDFLARE_TUNNEL_TOKEN/);
+    if (previousImage) {
+        stage = 'upgrade fixture on previous release';
+        composeCommand(composeFile, { ...env, PLAYGROUND_IMAGE: previousImage },
+            'up', '-d', '--wait', '--wait-timeout', '90', '--pull', 'never', 'app');
+        const file = await manage('/files', 'POST', upgradeBytes, {
+            'content-type': 'application/octet-stream', 'x-file-name': 'prior-version.bin'
+        });
+        await manage('/endpoints', 'POST', {
+            name: 'Upgrade fixture', method: 'GET', path: '/api/previous-release', response: { mode: 'file', fileId: file.id }
+        });
+        assert.equal((await manage('/test', 'POST', { path: '/api/previous-release', method: 'GET' })).status, 200);
+    }
+    // Start the services that can be exercised without a provisioned Cloudflare tunnel.
+    stage = 'initial startup';
+    compose('up', '-d', '--wait', '--wait-timeout', '90', '--pull', 'never', 'app', 'ingress');
+    if (previousImage) {
+        stage = 'upgrade data compatibility';
+        assert.ok((await manage('/history?search=previous-release')).length);
+        assert.deepEqual(Buffer.from(await (await request('/api/previous-release')).arrayBuffer()), upgradeBytes);
+    }
     assert.deepEqual(await (await request('/api/heartbeat')).json(), { ok: true });
     assert.deepEqual(await (await request('/api/heartbeat', { method: 'POST' })).json(), { received: true });
     stage = 'admin listener and ingress authentication';
@@ -55,7 +99,7 @@ try {
     assert.equal((await fetch(baseAdmin + '/dashboard/socket.io/?EIO=4&transport=polling', { headers: { connection: 'close' } })).status, 401);
     assert.equal((await fetch(baseAdmin + '/dashboard/overview', { headers: { authorization: basic, connection: 'close' } })).status, 200);
     assert.equal((await fetch(baseApi + '/api/ping')).status, 401);
-    for (const path of ['/dashboard/overview', '/manage/endpoints', '/red/flows', '/dashboard/socket.io/?EIO=4&transport=polling', '/api/%2e%2e/manage/endpoints', '/api/%2fmanage/endpoints', '/%61pi/heartbeat', '/api//heartbeat', '/api/%5cmanage/endpoints']) {
+    for (const path of ['/health', '/_playground/ready', '/dashboard/overview', '/manage/endpoints', '/red/flows', '/dashboard/socket.io/?EIO=4&transport=polling', '/api/%2e%2e/manage/endpoints', '/api/%2fmanage/endpoints', '/%61pi/heartbeat', '/api//heartbeat', '/api/%5cmanage/endpoints']) {
         const status = await new Promise((resolve, reject) => {
             const req = http.get(baseApi, { path, headers: { authorization: basic, 'x-api-key': env.API_KEY } }, result => {
                 result.resume();
@@ -65,8 +109,23 @@ try {
         });
         assert.equal(status, 404, path);
     }
+    const expect = await new Promise((resolve, reject) => {
+        const req = http.request(baseApi + '/api/heartbeat', {
+            method: 'POST',
+            headers: { 'x-api-key': 'invalid', expect: '100-continue', 'content-length': 32, connection: 'close' }
+        }, result => {
+            result.resume();
+            result.on('end', () => resolve(result.statusCode));
+        });
+        req.on('continue', () => { req.destroy(); reject(new Error('Ingress accepted a body before authentication')); });
+        req.on('error', reject);
+        req.setTimeout(4000, () => req.destroy(new Error('Ingress admission timed out')));
+        req.flushHeaders();
+    });
+    assert.equal(expect, 401);
     stage = 'network membership and simulated edge client';
     const app = compose('ps', '-q', 'app');
+    const ingress = compose('ps', '-q', 'ingress');
     assert.equal(docker('inspect', '--format', '{{.Config.User}}', app), 'node');
     assert.equal(docker('inspect', '--format', '{{.HostConfig.ReadonlyRootfs}}', app), 'true');
     docker('exec', app, 'node', '-e',
@@ -75,7 +134,16 @@ try {
     assert.deepEqual(Object.keys(networks).sort(), [project + '_control', project + '_origin']);
     assert.equal(docker('network', 'inspect', '--format', '{{.Internal}}', project + '_origin'), 'true');
     docker('run', '--rm', '--network', project + '_edge', '--entrypoint', 'node', '--env', 'API_KEY', image, '-e',
-        "const a=require('node:assert/strict'); Promise.all([fetch('http://ingress:8080/api/heartbeat',{headers:{'x-api-key':process.env.API_KEY}}).then(r=>a.equal(r.status,200)),fetch('http://ingress:8080/manage/endpoints').then(r=>a.equal(r.status,404)),a.rejects(fetch('http://app:1880/health',{signal:AbortSignal.timeout(2500)}))]).catch(e=>{console.error(e);process.exit(1)})");
+        "const a=require('node:assert/strict'); Promise.all([fetch('http://ingress:8080/api/heartbeat',{headers:{'x-api-key':process.env.API_KEY}}).then(r=>a.equal(r.status,200)),fetch('http://ingress:8080/manage/endpoints').then(r=>a.equal(r.status,404)),a.rejects(fetch('http://app:1880/health',{signal:AbortSignal.timeout(2500)})),a.rejects(fetch('http://ingress:8081/health',{signal:AbortSignal.timeout(2500)}))]).catch(e=>{console.error(e);process.exit(1)})");
+    stage = 'origin interruption and ingress recovery';
+    compose('stop', 'app');
+    await health(ingress, 'unhealthy');
+    assert.equal((await request('/api/heartbeat')).status, 502);
+    assert.equal((await fetch(baseApi + '/manage/endpoints')).status, 404);
+    compose('start', 'app');
+    await health(ingress, 'healthy');
+    assert.equal(compose('ps', '-q', 'ingress'), ingress);
+    assert.deepEqual(await (await request('/api/heartbeat')).json(), { ok: true });
     stage = 'endpoint and file persistence setup';
     const ping = (await manage('/endpoints')).find(item => item.path === '/api/ping');
     await manage('/endpoints/' + ping.id, 'DELETE');
@@ -90,13 +158,13 @@ try {
     assert.equal(partial.status, 206);
     assert.equal(partial.headers.get('content-range'), 'bytes 1024-1030/1031');
     stage = 'container replacement';
-    compose('up', '-d', '--force-recreate', '--wait', '--wait-timeout', '90', '--pull', 'never');
+    compose('up', '-d', '--force-recreate', '--wait', '--wait-timeout', '90', '--pull', 'never', 'app', 'ingress');
     assert.notEqual(compose('ps', '-q', 'app'), app);
     assert.equal(await (await request('/api/persist')).text(), 'persisted');
     assert.equal((await request('/api/ping')).status, 404);
     assert.deepEqual(Buffer.from(await (await request('/api/example-binary')).arrayBuffer()), bytes);
     assert.ok((await manage('/history?search=persisted')).length);
-    console.log('Container acceptance passed: fresh install, isolated ingress, authentication, binary delivery and volume replacement.');
+    console.log('Container acceptance passed: standalone Compose, isolated ingress, early authentication, origin recovery, binary delivery and volume replacement.');
 } catch (error) {
     console.error('Container acceptance failed during ' + stage);
     console.error(compose('logs', '--no-color', '--tail', '40'));

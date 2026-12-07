@@ -12,6 +12,10 @@ const { join } = require('node:path');
 const { after, before, test } = require('node:test');
 const { setTimeout: wait } = require('node:timers/promises');
 const { crc32 } = require('node:zlib');
+const { DatabaseSync } = require('node:sqlite');
+const { loadConfig } = require('../src/config');
+const { render } = require('../src/http-utils');
+const { openStore } = require('../src/store');
 
 const dir = join(__dirname, '..');
 const token = () => randomBytes(24).toString('hex');
@@ -248,6 +252,8 @@ test('supports fixed delays, repeated sequence, queues and deterministic respons
     for (const status of [200, 503, 200, 503]) assert.equal((await call(errors.path)).status, status);
     const malformed = await make('/api/malformed', { response: { mode: 'json', body: '{"ok":true}' }, fault: { enabled: true, numbers: [1], action: 'malformed' } });
     assert.equal(await (await call(malformed.path)).text(), '{"incomplete":');
+    const [malformedRow] = await operation('/history?endpointId=' + malformed.id);
+    assert.equal((await operation('/history/' + malformedRow.id)).responseBody.data, '{"incomplete":');
     assert.equal(await (await call(malformed.path)).text(), '{"ok":true}');
     for (const action of ['truncate', 'corrupt']) {
         const changed = await make('/api/' + action, {
@@ -357,4 +363,161 @@ test('rejects excess concurrency while in-flight requests still complete', async
     assert.ok(statuses.includes(200));
     assert.ok(statuses.includes(429));
     assert.ok(statuses.every(value => [200, 429].includes(value)));
+});
+
+test('bounds UTF-8 rendering and JSON substitutions before assembling the response', async () => {
+    const face = '\uD83D\uDE03';
+    assert.equal(render('{{a}}{{b}}', { a: face[0], b: face[1] }, undefined, 4), face);
+    assert.throws(() => render('{{a}}{{b}}', { a: face[0], b: face[1] }, undefined, 3), { status: 422 });
+    const nested = { message: 'a'.repeat(1023) + face + '\n"\\\uD800', values: [null, 3, true, { pass: false }] };
+    assert.equal(render('{{json:body}} {{body}} {{missing}} {{json:missing}}', { body: nested }),
+        JSON.stringify(nested) + ' ' + JSON.stringify(nested) + '  null');
+    const value = face.repeat(900);
+    const requestBody = JSON.stringify({ value });
+    const options = { method: 'POST', headers: { 'content-type': 'application/json' }, body: requestBody };
+    const routes = [
+        ['/api/repeated-text', text('{{body.value}}'.repeat(310))],
+        ['/api/repeated-json', text('{{json:body}}'.repeat(310))],
+        ['/api/large-header', { ...text('ok'), headers: { 'x-preview': '{{body.value}}{{body.value}}' } }],
+        ['/api/many-headers', { ...text('ok'), headers: Object.fromEntries(Array.from({ length: 5 }, (_, i) => ['x-test-' + i, 'a'.repeat(3000)])) }]
+    ];
+    for (const [path, response] of routes) {
+        await make(path, { method: 'POST', response });
+        const result = await call(path, options);
+        assert.equal(result.status, 422, path);
+        assert.match((await result.json()).error, /size limit/);
+        assert.equal((await call('/api/heartbeat')).status, 200);
+    }
+    await make('/api/valid-template', { method: 'POST', response: { mode: 'json', body: '{{json:body}}', headers: { 'x-sample': '{{query.id}}' } } });
+    const reply = await call('/api/valid-template?id=sample', options);
+    assert.equal(reply.headers.get('x-sample'), 'sample');
+    assert.deepEqual(await reply.json(), { value });
+});
+
+function expectContinue(path, key, payload, length = payload.length) {
+    return new Promise((resolve, reject) => {
+        let continued = false;
+        const request = http.request(api + path, {
+            method: 'POST', headers: { 'x-api-key': key, expect: '100-continue', 'content-length': length, connection: 'close' }
+        }, response => {
+            response.resume();
+            response.on('end', () => resolve({ status: response.statusCode, continued }));
+        });
+        request.on('continue', () => { continued = true; request.end(payload); });
+        request.on('error', reject);
+        request.setTimeout(3000, () => request.destroy(new Error('Timed out waiting for admission')));
+        request.flushHeaders();
+    });
+}
+
+test('isolates anonymous concurrency and preserves priority and raw or JSON body matching', async () => {
+    const path = '/api/anonymous-match';
+    await make(path, { method: 'POST', priority: 10, match: { raw: 'protected' }, response: text('protected') });
+    await make(path, { method: 'POST', auth: 'none', match: { raw: 'public' }, response: { ...text('public'), delayMs: 350 } });
+    assert.deepEqual(await expectContinue('/api/heartbeat', 'invalid', Buffer.from('abc')), { status: 401, continued: false });
+    assert.deepEqual(await expectContinue('/api/heartbeat', credentials.API_KEY, Buffer.alloc(0), 5000), { status: 413, continued: false });
+    assert.deepEqual(await expectContinue(path, 'invalid', Buffer.from('public')), { status: 200, continued: true });
+    assert.equal((await fetch(api + path, { method: 'POST', body: 'protected' })).status, 401);
+    const slow = Array.from({ length: 10 }, () => fetch(api + path, { method: 'POST', body: 'public' })
+        .then(async response => { await response.text(); return response.status; }));
+    assert.equal((await call('/api/heartbeat')).status, 200);
+    const statuses = await Promise.all(slow);
+    assert.equal(statuses.filter(status => status === 200).length, 3);
+    assert.equal(statuses.filter(status => status === 429).length, 7);
+    assert.equal((await fetch(api + path, { method: 'POST', body: 'public' })).status, 200);
+    await make('/api/anonymous-json', { method: 'POST', auth: 'none', match: { json: { ok: true } }, response: text('matched') });
+    assert.equal((await fetch(api + '/api/anonymous-json', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"ok":true}'
+    })).status, 200);
+});
+
+test('redacts configured credentials from templates, previews, pending requests and exports', async () => {
+    const key = credentials.API_KEY;
+    const basic = authorization.slice(6);
+    const json = { keyValue: key, encoded: basic, extra: 'test-private-value', markup: '<b>synthetic markup</b>' };
+    const settings = (await operation('/settings')).settings;
+    await operation('/settings', 'PUT', { ...settings, redacted: ['extra'], variables: { sample: key } });
+    const item = await make('/api/privacy', { method: 'POST', response: { mode: 'manual', timeoutMs: 5000 } });
+    const waiting = call(item.path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(json) });
+    const pending = await until(async () => (await operation('/pending'))[0]);
+    assert.doesNotMatch(JSON.stringify(pending), new RegExp([key, basic, json.extra].join('|')));
+    await operation('/pending/' + pending.id, 'POST', { mode: 'json', body: '{"sent":{{json:body.keyValue}},"env":{{json:vars.sample}},"encoded":{{json:body.encoded}}}' });
+    assert.deepEqual(await (await waiting).json(), { sent: '[REDACTED]', env: '[REDACTED]', encoded: '[REDACTED]' });
+
+    const binary = Buffer.from('^' + key + '$');
+    const file = await (await manage('/files', 'POST', binary, { 'content-type': 'application/octet-stream', 'x-file-name': 'synthetic-preview.bin' })).json();
+    const download = await make('/api/privacy-file', { response: { mode: 'file', fileId: file.id } });
+    const range = await call(download.path, { headers: { range: 'bytes=1-12' } });
+    assert.equal(await range.text(), key.slice(0, 12));
+    const [rangeRow] = await operation('/history?endpointId=' + download.id);
+    const history = await operation('/history/' + rangeRow.id);
+    assert.equal(Buffer.from(history.responseBody.data, 'hex').toString(), '*'.repeat(12));
+
+    await make('/api/privacy-binary', { response: { mode: 'binary', body: binary.toString('base64') } });
+    await make('/api/privacy-config', { response: { mode: 'json', body: '{"nested":{"extra":"test-private-value","password":"synthetic-only"}}' } });
+    const exported = await manage('/config');
+    assert.match(exported.headers.get('x-playground-export-warning'), /Review/);
+    const rules = (await exported.json()).endpoints;
+    assert.equal(Buffer.from(rules.find(rule => rule.path === '/api/privacy-binary').response.body, 'base64').toString(), '^' + '*'.repeat(key.length) + '$');
+    assert.doesNotMatch(rules.find(rule => rule.path === '/api/privacy-config').response.body, /test-private-value|synthetic-only/);
+    const historyExport = await manage('/history/export', 'POST', { ids: [pending.id, rangeRow.id] });
+    assert.match(historyExport.headers.get('x-playground-export-warning'), /Review/);
+    assert.doesNotMatch(await historyExport.text(), new RegExp([key, basic, json.extra].join('|')));
+
+    await operation('/settings', 'PUT', { ...settings, logBodyBytes: 0 });
+    const response = call(item.path, { method: 'POST', body: 'synthetic-unlogged-request' });
+    const unlogged = await until(async () => (await operation('/pending'))[0]);
+    await operation('/pending/' + unlogged.id, 'POST', text('synthetic-unlogged-response'));
+    await response;
+    const db = new DatabaseSync(join(dataDir, 'playground.sqlite'), { readOnly: true });
+    try {
+        const saved = db.prepare('SELECT data FROM history WHERE id=?').get(unlogged.id).data;
+        assert.doesNotMatch(saved, /requestBody|responseBody|synthetic-unlogged/);
+    } finally { db.close(); }
+    assert.equal(Object.hasOwn(await operation('/history/' + pending.id), 'requestBody'), false);
+    await operation('/settings', 'PUT', settings);
+});
+
+test('refreshes lookup after duplication, replace, restore and transaction rollback', async () => {
+    const original = await make('/api/cache', { response: text('original') });
+    assert.equal(await (await call(original.path)).text(), 'original');
+    const copy = await operation('/endpoints/' + original.id + '/duplicate', 'POST');
+    await operation('/endpoints/' + copy.id, 'PATCH', { enabled: true });
+    assert.equal(await (await call(original.path)).text(), 'original');
+    await operation('/endpoints/' + original.id, 'DELETE');
+    assert.equal(await (await call(original.path)).text(), 'original');
+    const document = { schemaVersion: 1, endpoints: [rule('/api/cache', { response: text('imported') })] };
+    await operation('/config/import', 'POST', { document, mode: 'replace', preview: false });
+    assert.equal(await (await call(original.path)).text(), 'imported');
+    assert.equal((await call('/api/heartbeat')).status, 404);
+    await operation('/examples', 'POST');
+    assert.equal((await call('/api/heartbeat')).status, 200);
+    const rollbackDir = await mkdtemp(join(tmpdir(), 'api-cache-test-'));
+    const cache = openStore(loadConfig({ ...credentials, DATA_DIR: rollbackDir }));
+    try {
+        const before = [...cache.rules('GET')].map(row => row.id);
+        assert.throws(() => cache.transaction(() => {
+            cache.clearEndpoints();
+            assert.deepEqual([...cache.rules('GET')], []);
+            throw new Error('Rollback fixture');
+        }), /Rollback fixture/);
+        assert.deepEqual([...cache.rules('GET')].map(row => row.id), before);
+    } finally {
+        cache.close();
+        await rm(rollbackDir, { recursive: true, force: true, maxRetries: 5 });
+    }
+});
+
+test('invalid credentials exhaust only their own rate allowance', async () => {
+    await stop();
+    env.MAX_REQUESTS_PER_MINUTE = '5';
+    env.MAX_ANONYMOUS_REQUESTS_PER_MINUTE = '4';
+    await start();
+    for (let i = 0; i < 10; i++) {
+        const response = await call('/api/heartbeat', { headers: { 'x-api-key': 'invalid', 'x-forwarded-for': '198.51.100.' + i } });
+        assert.equal(response.status, i < 4 ? 401 : 429);
+        await response.text();
+    }
+    for (let i = 0; i < 5; i++) assert.equal((await call('/api/heartbeat')).status, 200);
+    assert.equal((await call('/api/heartbeat')).status, 429);
 });
