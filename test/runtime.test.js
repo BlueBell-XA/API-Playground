@@ -186,7 +186,22 @@ test('applies endpoint lifecycle changes without restarting the runtime', async 
 test('streams a 32 MiB upload and reconstructs a binary exactly from ranges and application-level chunks', async () => {
     const upload = (name, buffer) => manage('/files', 'POST', buffer, { 'content-type': 'application/octet-stream', 'x-file-name': encodeURIComponent(name) });
     assert.equal((await upload('../synthetic.bin', Buffer.alloc(20))).status, 400);
-    assert.equal((await upload('oversized.bin', Buffer.alloc(32 * 1024 ** 2 + 1))).status, 413);
+    // The server closes an oversized upload before reading it. Sending its body
+    // concurrently can surface EPIPE in the client before it sees the HTTP status.
+    const oversized = await new Promise((resolve, reject) => {
+        const request = http.request(admin + '/manage/files', {
+            method: 'POST',
+            headers: { authorization, 'x-playground-action': '1', 'content-type': 'application/octet-stream',
+                'x-file-name': 'oversized.bin', 'content-length': 32 * 1024 ** 2 + 1 }
+        }, response => {
+            response.resume();
+            response.once('end', () => resolve(response.statusCode));
+        });
+        request.once('error', reject);
+        request.setTimeout(3000, () => request.destroy(new Error('Timed out waiting for upload rejection')));
+        request.flushHeaders();
+    });
+    assert.equal(oversized, 413);
     const max = Buffer.alloc(32 * 1024 ** 2, 0x5a);
     const fullSize = await (await upload('limit.bin', max)).json();
     assert.equal(fullSize.size, max.length);
