@@ -23,7 +23,10 @@ WORKDIR /opt/playground
 COPY package.json ./
 # Node-RED resolves the npm manifest at startup. Palette installation is disabled.
 COPY --from=dependencies /opt/playground/node_modules ./node_modules
-RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
+        libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
+    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
     && mkdir /data && chown node:node /data && chmod 0700 /data
 COPY LICENSE THIRD-PARTY.md ./
 COPY src/ ./src/
