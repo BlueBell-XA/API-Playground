@@ -1,0 +1,197 @@
+<template>
+  <main class="pg">
+    <header class="pg-head"><div><h1>Endpoints</h1><p>First matching rule wins. Sort order is highest priority, then oldest rule.</p></div><button class="primary" @click="edit(null)">New endpoint</button></header>
+    <p v-if="error" class="pg-message pg-error" role="alert">{{ error }}</p><p v-if="notice" class="pg-message" role="status">{{ notice }}</p>
+    <div class="pg-split">
+      <section class="pg-card">
+        <label>Search endpoints<input v-model="search" type="search"></label>
+        <p v-if="!filtered.length" class="pg-muted">No matching endpoints.</p>
+        <button v-for="item in filtered" :key="item.id" class="pg-row" :aria-pressed="draft?.id === item.id" @click="select(item)">
+          <span><strong>{{ item.method }}</strong> <code>{{ item.path }}</code></span>
+          <span class="pg-muted">{{ item.name }} · {{ item.enabled ? 'Enabled' : 'Disabled' }} · {{ item.hits }} hits</span>
+        </button>
+      </section>
+      <div>
+        <form v-if="draft" class="pg-card" @submit.prevent="save">
+          <h2>{{ draft.id ? 'Configure endpoint' : 'New endpoint' }}</h2>
+          <div class="pg-grid">
+            <label>Display name<input v-model.trim="draft.name" required maxlength="120"></label>
+            <label>Method<select v-model="draft.method"><option v-for="item in methods" :key="item">{{ item }}</option></select></label>
+            <label>Path<input v-model.trim="draft.path" required placeholder="/api/heartbeat/:id"></label>
+          </div>
+          <div class="pg-grid">
+            <label>Priority<input v-model.number="draft.priority" type="number" required min="-10000" max="10000"></label>
+            <label>Tags<input v-model="draft.tags" maxlength="256"></label>
+            <label>API authentication<select v-model="draft.auth"><option value="inherit">Deployment default</option><option value="required">Required</option><option value="none">Anonymous allowed</option></select></label>
+          </div>
+          <label>Description<input v-model="draft.description" maxlength="2048"></label>
+          <label class="check"><input v-model="draft.enabled" type="checkbox"> Enabled</label>
+          <details>
+            <summary>Request matching</summary>
+            <p class="pg-muted">Use :name for a path parameter or *name for a final wildcard. Conditions are ANDed. Query and headers use exact strings. JSON keys may use dot notation.</p>
+            <label>Query conditions (JSON object)<textarea v-model="fields.query"></textarea></label>
+            <label>Header conditions (JSON object)<textarea v-model="fields.headers"></textarea></label>
+            <label>JSON field conditions (JSON object)<textarea v-model="fields.json"></textarea></label>
+            <label class="check"><input v-model="rawMatch" type="checkbox"> Match an exact raw body</label>
+            <div v-if="rawMatch"><label>Raw encoding<select v-model="rawEncoding"><option value="raw">UTF-8 text</option><option value="rawBase64">Base64</option></select></label><label>Exact body<textarea v-model="fields.raw"></textarea></label></div>
+          </details>
+          <details open>
+            <summary>Response</summary>
+            <div class="pg-grid">
+              <label>Mode<select v-model="draft.response.mode"><option v-for="mode in modes" :key="mode" :value="mode">{{ modeNames[mode] || mode }}</option></select></label>
+              <label>HTTP status<input v-model.number="draft.response.status" type="number" min="200" max="599" required></label>
+              <label>Delay (ms)<input v-model.number="draft.response.delayMs" type="number" min="0" required></label>
+              <label>Content type<input v-model="draft.response.contentType" placeholder="Use mode default"></label>
+            </div>
+            <label>Response headers (JSON object)<textarea v-model="fields.responseHeaders"></textarea></label>
+            <label v-if="['json','text','xml','html','binary'].includes(draft.response.mode)">Response body {{ draft.response.mode === 'binary' ? '(base64)' : '' }}<textarea v-model="draft.response.body" rows="5" spellcheck="false"></textarea></label>
+            <p v-if="['json','text','xml','html'].includes(draft.response.mode)" class="pg-muted">Templates accept <code v-text="templateExample"></code>. JSON bodies are sent as entered.</p>
+            <label v-if="['json','text','xml','html','file','chunk'].includes(draft.response.mode)">Associated file
+              <select v-model="draft.response.fileId"><option value="">None</option><option v-for="file in files" :key="file.id" :value="file.id">{{ file.displayName }} ({{ file.size }} bytes)</option></select>
+            </label>
+            <div v-if="draft.response.fileId && ['json','text','xml','html','chunk'].includes(draft.response.mode)">
+              <label>Chunk size (bytes)<input v-model.number="draft.response.chunkSize" type="number" min="1" list="pg-chunk-sizes"></label>
+              <datalist id="pg-chunk-sizes"><option v-for="size in [256,512,1024,2048,4096,8192,16384]" :key="size" :value="size"></option></datalist>
+            </div>
+            <div v-if="draft.response.mode === 'chunk'" class="pg-grid">
+              <label>Chunk addressing<select v-model="draft.response.chunkMode"><option value="index">Chunk index</option><option value="offset">Offset and length</option></select></label>
+              <label>Output encoding<select v-model="draft.response.encoding"><option value="binary">Binary</option><option value="base64">Base64</option><option value="json">JSON wrapper</option></select></label>
+              <label v-if="draft.response.chunkMode === 'index'">Index parameter<input v-model="draft.response.indexParam"></label>
+              <template v-else><label>Offset parameter<input v-model="draft.response.offsetParam"></label><label>Length parameter<input v-model="draft.response.lengthParam"></label></template>
+            </div>
+            <template v-if="['sequence','random'].includes(draft.response.mode)">
+              <label v-if="draft.response.mode === 'sequence'">Repeat each step<input v-model.number="draft.response.repeat" type="number" min="1" required></label>
+              <label>Response steps (JSON array)<textarea v-model="fields.steps" rows="6"></textarea></label>
+            </template>
+            <template v-if="draft.response.mode === 'manual'">
+              <label>Wait (ms)<input v-model.number="draft.response.timeoutMs" type="number" min="100" max="120000" required></label>
+              <label>Timeout fallback (JSON response)<textarea v-model="fields.fallback"></textarea></label>
+            </template>
+          </details>
+          <details>
+            <summary>Fault injection</summary>
+            <label class="check"><input v-model="draft.fault.enabled" type="checkbox"> Enable faults</label>
+            <div v-if="draft.fault.enabled">
+              <div class="pg-grid">
+                <label>Action<select v-model="draft.fault.action"><option v-for="fault in faults" :key="fault">{{ fault }}</option></select></label>
+                <label>Probability (%)<input v-model.number="draft.fault.chance" type="number" min="0" max="100" required></label>
+                <label>Every Nth request (0 disables)<input v-model.number="draft.fault.every" type="number" min="0" required></label>
+                <label>Selected request numbers<input v-model="fields.numbers" placeholder="2, 5, 9"></label>
+                <label>Minimum random delay (ms)<input v-model.number="draft.fault.minDelayMs" type="number" min="0" required></label>
+                <label>Maximum random delay (ms)<input v-model.number="draft.fault.maxDelayMs" type="number" min="0" required></label>
+                <label v-if="draft.fault.action === 'error'">Error status<input v-model.number="draft.fault.status" type="number" min="400" max="599" required></label>
+                <label v-if="['error','content-type'].includes(draft.fault.action)">Fault content type<input v-model="draft.fault.contentType"></label>
+                <label v-if="draft.fault.action === 'truncate'">Bytes to send<input v-model.number="draft.fault.bytes" type="number" min="0" required></label>
+                <label v-if="draft.fault.action === 'no-response'">Wait before closing (ms)<input v-model.number="draft.fault.timeoutMs" type="number" min="100" max="120000" required></label>
+              </div>
+              <label v-if="['error','malformed'].includes(draft.fault.action)">Fault body<textarea v-model="draft.fault.body"></textarea></label>
+            </div>
+          </details>
+          <div class="pg-actions end">
+            <button v-if="draft.id" type="button" :disabled="busy" @click="duplicate">Duplicate</button>
+            <button v-if="draft.id" type="button" :disabled="busy" @click="toggle">{{ draft.enabled ? 'Disable' : 'Enable' }}</button>
+            <button v-if="draft.id" type="button" class="danger" :disabled="busy" @click="remove">Delete</button>
+            <button class="primary" :disabled="busy">Save endpoint</button>
+          </div>
+        </form>
+        <div v-else class="pg-card pg-muted">Select an endpoint or create a rule to get started.</div>
+        <section v-if="draft?.id" class="pg-card">
+          <h2>Test request</h2>
+          <form @submit.prevent="test">
+            <label>Concrete path and query<input v-model="probe.path" required></label>
+            <label>Request headers (JSON object)<textarea v-model="probe.headers"></textarea></label>
+            <label v-if="!['GET','HEAD'].includes(draft.method)">Request body<textarea v-model="probe.body"></textarea></label>
+            <button :disabled="busy">Send {{ draft.method }}</button>
+            <pre v-if="probe.result">{{ pretty(probe.result) }}</pre>
+            <p v-if="probe.result" class="pg-muted">See Request History for the captured exchange.</p>
+          </form>
+        </section>
+        <section v-if="draft?.id" class="pg-card">
+          <h2>Queued responses</h2>
+          <p class="pg-muted">Each queued response is consumed by one subsequent request to this rule.</p>
+          <div v-for="item in queue" :key="item.id" class="pg-actions"><code>#{{ item.id }} · {{ item.response.status }} · {{ item.response.mode }}</code><button @click="cancelQueued(item.id)">Remove</button></div>
+          <form @submit.prevent="enqueue">
+            <label>One-time response (JSON configuration)<textarea v-model="queueInput"></textarea></label>
+            <div class="pg-actions"><button :disabled="busy">Queue response</button><button type="button" :disabled="busy" @click="reset">Reset rule counters</button></div>
+          </form>
+        </section>
+      </div>
+    </div>
+  </main>
+</template>
+<script>
+const modes = ['json','text','xml','html','binary','file','chunk','empty','sequence','random','manual']
+const clone = value => JSON.parse(JSON.stringify(value))
+const blank = () => ({
+    name:'', method:'GET', path:'/api/', enabled:true, auth:'inherit', description:'', tags:'', priority:0,
+    response:{ mode:'json', status:200, body:'{}', contentType:'', delayMs:0, fileId:'', chunkSize:1024, chunkMode:'index',
+        encoding:'binary', indexParam:'index', offsetParam:'offset', lengthParam:'length', repeat:1, timeoutMs:15000 },
+    fault:{ enabled:false, action:'none', chance:100, every:0, numbers:[], minDelayMs:0, maxDelayMs:0, status:503, body:'', contentType:'text/plain', bytes:16, timeoutMs:15000 }
+})
+export default {
+    mixins:[pg],
+    data:() => ({
+        methods, modes, modeNames:{ json:'JSON', xml:'XML', html:'HTML', binary:'Raw binary', file:'Uploaded file', chunk:'File chunk', sequence:'Sequential', random:'Randomised' },
+        faults:['none','error','empty','malformed','content-type','truncate','corrupt','disconnect','no-response'],
+        draft:null, endpoints:[], files:[], search:'', fields:{}, rawMatch:false, rawEncoding:'raw',
+        templateExample:'{{json:request.path}} · {{file.sha256}} · {{counter}}',
+        probe:{}, queue:[], queueInput:pretty({ mode:'json', status:200, body:'{"queued":true}' })
+    }),
+    computed:{
+        filtered() {
+            const term = this.search.toLowerCase()
+            return this.endpoints.filter(item => [item.name,item.path,item.method,item.tags].join(' ').toLowerCase().includes(term))
+        }
+    },
+    methods:{
+        async load() { [this.endpoints,this.files] = await Promise.all([request('/endpoints'),request('/files')]) },
+        edit(item) {
+            const base = blank()
+            this.draft = item ? { ...base, ...clone(item), response:{ ...base.response, ...clone(item.response) }, fault:{ ...base.fault, ...clone(item.fault) } } : base
+            const match = item?.match || {}
+            this.rawMatch = match.raw !== undefined || match.rawBase64 !== undefined
+            this.rawEncoding = match.rawBase64 !== undefined ? 'rawBase64' : 'raw'
+            this.fields = {
+                query:pretty(match.query || {}), headers:pretty(match.headers || {}), json:pretty(match.json || {}),
+                raw:match[this.rawEncoding] || '', responseHeaders:pretty(item?.response.headers || {}),
+                steps:pretty(item?.response.steps || [{ mode:'json', body:'{"step":1}' },{mode:'json', body:'{"step":2}'}]),
+                fallback:pretty(item?.response.fallback || { mode:'empty', status:504 }), numbers:(item?.fault.numbers || []).join(', ')
+            }
+            this.probe = { path:item?.path || '/api/', headers:'{}', body:'', result:null }
+            this.queue = []
+        },
+        async select(item) {
+            this.edit(item)
+            try {
+                const queue = await request('/endpoints/'+item.id+'/queue')
+                if (this.draft?.id === item.id) this.queue = queue
+            } catch (error) { this.error = error.message }
+        },
+        route(suffix = '') { return '/endpoints/' + this.draft.id + suffix },
+        async save() {
+            await this.act(async () => {
+                const data = clone(this.draft)
+                data.match = { query:JSON.parse(this.fields.query), headers:JSON.parse(this.fields.headers), json:JSON.parse(this.fields.json) }
+                if (this.rawMatch) data.match[this.rawEncoding] = this.fields.raw
+                data.response.headers = JSON.parse(this.fields.responseHeaders)
+                if (['sequence','random'].includes(data.response.mode)) data.response.steps = JSON.parse(this.fields.steps)
+                if (data.response.mode === 'manual') data.response.fallback = JSON.parse(this.fields.fallback)
+                data.fault.numbers = this.fields.numbers.trim() ? this.fields.numbers.split(',').map(value => Number(value.trim())) : []
+                const item = await request(data.id ? this.route() : '/endpoints', data.id ? 'PUT' : 'POST', data)
+                await this.load()
+                await this.select(item)
+            }, 'Endpoint saved')
+        },
+        async duplicate() { await this.act(async () => { const item = await request(this.route('/duplicate'),'POST'); await this.load(); await this.select(item) }, 'Disabled copy created') },
+        async toggle() { await this.act(async () => { const item = await request(this.route(),'PATCH',{enabled:!this.draft.enabled}); await this.load(); await this.select(item) }, 'Endpoint updated') },
+        async remove() {
+            if (!window.confirm('Delete this endpoint and its queued responses?')) return
+            await this.act(async () => { await request(this.route(),'DELETE'); this.draft = null; await this.load() }, 'Endpoint deleted')
+        },
+        async test() { await this.act(async () => { this.probe.result = await request('/test','POST',{path:this.probe.path,method:this.draft.method,headers:JSON.parse(this.probe.headers),body:this.probe.body}) }, 'Test request completed') },
+        async enqueue() { await this.act(async () => { this.queue = await request(this.route('/queue'),'POST',JSON.parse(this.queueInput)) }, 'Response queued') },
+        async cancelQueued(id) { await this.act(async () => { await request(this.route('/queue/'+id),'DELETE'); this.queue = await request(this.route('/queue')) }, 'Queued response removed') },
+        async reset() { if (window.confirm('Reset this rule’s request and sequence counters?')) await this.act(async () => { await request(this.route('/reset'),'POST'); await this.load() }, 'Counters reset') }
+    }
+}
+</script>

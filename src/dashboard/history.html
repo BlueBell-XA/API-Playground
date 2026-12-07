@@ -1,0 +1,115 @@
+<template>
+  <main class="pg">
+    <header class="pg-head"><div><h1>Request History</h1><p>Inspect incoming requests, responses and delivery outcomes.</p></div><label class="check"><input v-model="following" type="checkbox"> Live feed</label></header>
+    <p v-if="error" class="pg-message pg-error" role="alert">{{ error }}</p><p v-if="notice" class="pg-message" role="status">{{ notice }}</p>
+    <form class="pg-card" @submit.prevent="apply">
+      <div class="pg-grid">
+        <label>Search<input type="search" v-model="filters.search" placeholder="Path, headers, or body"></label>
+        <label>Method<select v-model="filters.method"><option value="">All</option><option v-for="method in methods" :key="method">{{ method }}</option></select></label>
+        <label>Endpoint<select v-model="filters.endpointId"><option value="">All</option><option v-for="endpoint in endpoints" :key="endpoint.id" :value="endpoint.id">{{ endpoint.name }}</option></select></label>
+        <label>Status<input v-model="filters.status" type="number" min="100" max="599" placeholder="All"></label>
+        <label>From (UTC)<input v-model="filters.from" type="date"></label>
+        <label>To (UTC)<input v-model="filters.to" type="date"></label>
+      </div>
+      <div class="pg-actions end"><button class="primary">Apply filters</button></div>
+    </form>
+    <div class="pg-split pg-halves">
+      <section class="pg-card">
+        <div class="pg-actions"><button :disabled="!selected.length" @click="exportSelected">Export selected ({{ selected.length }})</button><button class="danger" @click="clear">Clear history</button></div>
+        <p v-if="!rows.length" class="pg-muted">No requests match the current filters.</p>
+        <div v-else class="pg-scroll"><table>
+          <thead><tr><th scope="col">Export</th><th scope="col">Time (UTC)</th><th scope="col">Request</th><th scope="col">Status</th></tr></thead>
+          <tbody><tr v-for="row in rows" :key="row.id">
+            <td><input type="checkbox" v-model="selected" :value="row.id" :aria-label="'Select '+row.id"></td>
+            <td class="pg-time">{{ utc(row.time) }}</td>
+            <td class="pg-cell-path"><button class="pg-row" :aria-pressed="detail?.id===row.id" @click="inspect(row.id)">{{ row.method }} <code>{{ row.path }}</code></button></td>
+            <td><strong class="pg-status" :class="{failed:row.status>=400 || row.state==='disconnected'}">{{ row.status ?? row.state }}</strong><br><span class="pg-muted">{{ row.latencyMs === null ? '—' : row.latencyMs + ' ms' }}</span></td>
+          </tr></tbody>
+        </table></div>
+        <div class="pg-actions"><button v-if="before" @click="first">Newest</button><button v-if="rows.length===100" @click="older">Older requests</button></div>
+      </section>
+      <section class="pg-card">
+        <h2>Request inspection</h2>
+        <p v-if="!detail" class="pg-muted">Select a request to view both sides of the exchange.</p>
+        <template v-else>
+          <dl><dt>Request ID</dt><dd><code>{{ detail.id }}</code></dd>
+            <dt>Rule</dt><dd>{{ detail.endpoint || 'Unmatched' }} {{ detail.rule ? '(#'+detail.rule+')' : '' }} {{ detail.step ? ' · step '+detail.step : '' }}</dd>
+            <dt>Outcome</dt><dd>{{ detail.state }} {{ detail.manual ? ' · '+detail.manual : '' }} {{ detail.fault ? ' · '+detail.fault : '' }}</dd></dl>
+          <div class="pg-grid"><label>Direction<select v-model="direction"><option value="request">Request</option><option value="response">Response</option></select></label><label>View<select v-model="view"><option>Raw</option><option>JSON</option><option>Hexadecimal</option></select></label></div>
+          <h3>Headers</h3><pre>{{ pretty(detail[direction+'Headers'] || {}) }}</pre>
+          <template v-if="direction==='request'"><h3>Query</h3><pre>{{ pretty(detail.query) }}</pre></template>
+          <h3>Body · {{ number(detail[direction+'Bytes']) }} bytes</h3>
+          <p v-if="detail[direction+'Body']?.truncated" class="pg-muted">Preview limited by logging settings.</p>
+          <pre>{{ content }}</pre>
+          <div class="pg-actions"><button @click="copySide">Copy {{ direction }}</button><button @click="copyCurl">Copy cURL</button></div>
+        </template>
+      </section>
+    </div>
+  </main>
+</template>
+<script>
+function quote(value) { return "'" + String(value).replaceAll("'", "'\"'\"'") + "'" }
+function toHex(value) { return Array.from(new TextEncoder().encode(value), byte => byte.toString(16).padStart(2,'0')).join('') }
+function fromHex(value) { return new TextDecoder().decode(Uint8Array.from(value.match(/../g) || [], byte => parseInt(byte,16))) }
+export default {
+    mixins:[pg],
+    data:() => ({ methods, rows:[], endpoints:[], detail:null, selected:[], filters:{}, applied:{}, before:'', direction:'request', view:'JSON', live:true, following:true }),
+    computed:{
+        content() {
+            const body = this.detail?.[this.direction+'Body']
+            if (!body) return ''
+            if (this.view === 'Hexadecimal') {
+                const hex = body.format === 'hex' ? body.data : toHex(body.data)
+                return (hex.match(/.{1,32}/g) || []).map(part => part.match(/../g).join(' ')).join('\n')
+            }
+            const text = body.format === 'hex' ? fromHex(body.data) : body.data
+            if (this.view === 'JSON') { try { return pretty(JSON.parse(text)) } catch {} }
+            return text
+        }
+    },
+    methods:{
+        async load(force = false) {
+            if (!force && (!this.following || this.before)) return
+            const params = new URLSearchParams(Object.entries(this.applied).filter(([,value]) => value))
+            if (params.has('from')) params.set('from',params.get('from')+'T00:00:00.000Z')
+            if (params.has('to')) params.set('to',params.get('to')+'T23:59:59.999Z')
+            if (this.before) params.set('before',this.before)
+            this.rows = await request('/history?'+params)
+            if (!this.endpoints.length) this.endpoints = await request('/endpoints')
+            if (this.detail?.state === 'pending' && this.rows.some(row => row.id===this.detail.id && row.state!=='pending')) this.detail = await request('/history/'+this.detail.id)
+        },
+        async apply() { this.applied = {...this.filters}; this.before = ''; await this.act(() => this.load(true)) },
+        async older() { this.before = this.rows.at(-1).cursor; await this.act(() => this.load(true)) },
+        async first() { this.before = ''; await this.act(() => this.load(true)) },
+        async inspect(id) { await this.act(async () => { this.detail = await request('/history/'+id) }) },
+        async exportSelected() {
+            await this.act(async () => { this.saveJSON('playground-history.json',await request('/history/export','POST',{ids:this.selected})) }, 'Export downloaded')
+        },
+        async clear() {
+            if (!window.confirm('Permanently clear stored request history?')) return
+            await this.act(async () => { await request('/history','DELETE'); this.selected=[]; this.detail=null; this.before=''; await this.load(true) }, 'History cleared')
+        },
+        async copySide() {
+            await this.act(() => this.copy(pretty({headers:this.detail[this.direction+'Headers'],body:this.detail[this.direction+'Body']})), 'Copied')
+        },
+        async copyCurl() {
+            await this.act(async () => {
+                const d = this.detail
+                const query = new URLSearchParams(d.queryPairs || d.query).toString()
+                const path = d.path.split('/').map(encodeURIComponent).join('/')
+                const command = ['curl','-X',d.method,quote('https://api.example.invalid'+path+(query?'?'+query:''))]
+                for (const [name,value] of Object.entries(d.requestHeaders)) {
+                    if (!['host','content-length','transfer-encoding','connection','accept-encoding'].includes(name)) command.push('-H',quote(name+': '+value))
+                }
+                const body = d.requestBody
+                let prefix = ''
+                if (body?.data && body.format === 'hex') {
+                    prefix = 'printf %b '+quote(body.data.replace(/(..)/g,'\\x$1'))+' | '
+                    command.push('--data-binary','@-')
+                } else if (body?.data) command.push('--data-binary',quote(body.data))
+                await this.copy((body?.truncated ? '# Body is a truncated redacted preview\n' : '')+prefix+command.join(' '))
+            }, 'Redacted cURL copied. Replace the example hostname and credentials before use.')
+        }
+    }
+}
+</script>

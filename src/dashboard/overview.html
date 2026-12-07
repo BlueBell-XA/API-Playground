@@ -1,0 +1,39 @@
+<template>
+  <main class="pg">
+    <header class="pg-head"><div><h1>Overview</h1><p>Traffic and storage for this installation.</p></div><button @click="poll">Refresh</button></header>
+    <p v-if="error" class="pg-message pg-error" role="alert">{{ error }}</p>
+    <div v-if="stats" class="pg-grid pg-metrics">
+      <div v-for="item in metrics" :key="item.label" class="pg-card"><span class="pg-muted">{{ item.label }}</span><strong class="pg-stat">{{ item.value }}</strong></div>
+    </div>
+    <section v-if="stats" class="pg-card">
+      <h2>Requests over the past 12 minutes</h2>
+      <div class="pg-chart" aria-label="Requests per minute"><span v-for="(value,i) in bars" :key="i" :style="{height:(value/Math.max(1,...bars)*100)+'%'}" :title="value+' requests, '+(11-i)+' min ago'"></span></div>
+    </section>
+    <section class="pg-card">
+      <div class="pg-actions"><h2>Recent requests</h2></div>
+      <p v-if="!stats?.recent.length" class="pg-muted">Send a request to an API endpoint to see it here.</p>
+      <div v-else class="pg-scroll"><table><thead><tr><th>Time (UTC)</th><th>Method</th><th>Path</th><th>Status</th><th>Latency</th></tr></thead>
+        <tbody><tr v-for="item in stats.recent" :key="item.id"><td class="pg-time">{{ utc(item.time) }}</td><td>{{ item.method }}</td><td class="pg-cell-path"><code>{{ item.path }}</code></td>
+          <td class="pg-status" :class="{failed:item.status>=400}">{{ item.status ?? item.state }}</td><td>{{ item.latencyMs ?? '—' }} ms</td></tr></tbody>
+      </table></div>
+    </section>
+  </main>
+</template>
+<script>
+export default {
+    mixins: [pg],
+    data: () => ({ stats: null, live: true }),
+    computed: {
+        metrics() {
+            const s = this.stats
+            return [
+                ['Application', s.status], ['Total requests', number(s.requests)], ['Successful', number(s.successful)],
+                ['Failed or disconnected', number(s.failed)], ['Active endpoints', number(s.activeEndpoints)],
+                ['Uploaded files', number(s.uploadedFiles)], ['Pending manual requests', number(s.pending)], ['Stored files (bytes)', number(s.storageBytes)]
+            ].map(([label,value]) => ({ label,value }))
+        },
+        bars() { return this.stats.traffic }
+    },
+    methods: { async load() { this.stats = await request('/overview') } }
+}
+</script>

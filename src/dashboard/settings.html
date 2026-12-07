@@ -1,0 +1,94 @@
+<template>
+  <main class="pg">
+    <header class="pg-head"><div><h1>Settings</h1><p v-if="info">Version {{ info.version }} · build {{ info.build }}</p></div><button @click="poll">Refresh</button></header>
+    <p v-if="error" class="pg-message pg-error" role="alert">{{ error }}</p><p v-if="notice" class="pg-message" role="status">{{ notice }}</p>
+    <form v-if="info" class="pg-card" @submit.prevent="save">
+      <h2>Logging and storage</h2>
+      <div class="pg-grid">
+        <label v-for="item in numbers" :key="item.key">{{ item.label }}<input type="number" required v-model.number="values[item.key]" :min="item.min" :max="info.maxima[item.key]"></label>
+      </div>
+      <label>Additional redacted field names<input v-model="redacted" placeholder="Comma-separated field names"></label>
+      <label>Template test variables (JSON object of strings)<textarea v-model="variables" placeholder="{}"></textarea></label>
+      <div class="pg-actions end"><button class="primary" :disabled="busy">Save settings</button></div>
+    </form>
+    <section v-if="info" class="pg-card"><h2>Deployment and security</h2>
+      <div class="pg-grid"><dl v-for="item in security" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></dl></div>
+      <p class="pg-muted">Set credentials and security ceilings through deployment configuration. Endpoint authentication can be overridden per rule.</p>
+    </section>
+    <section class="pg-card">
+      <h2>Endpoint configurations <span class="pg-muted">· Schema 1</span></h2>
+      <div class="pg-actions"><button :disabled="busy" @click="exportConfig">Export JSON</button><button :disabled="busy" @click="restore">Restore heartbeat and ping examples</button></div>
+      <form @submit.prevent="inspect">
+        <label>Import JSON<input type="file" accept=".json,application/json" @change="readConfig"></label>
+        <div class="pg-grid">
+          <label>Import mode<select v-model="mode"><option value="merge">Merge</option><option value="replace">Replace all endpoints</option></select></label>
+          <label>Matching method, path and name<select v-model="duplicates"><option value="skip">Skip duplicates</option><option value="update">Update duplicates</option><option value="keep">Keep both</option></select></label>
+        </div>
+        <button :disabled="!document || busy">Preview import</button>
+      </form>
+      <div v-if="preview">
+        <h3>Planned changes</h3>
+        <p v-if="preview.missingFiles.length" class="pg-message pg-error">Missing files: {{ preview.missingFiles.join(', ') }}</p>
+        <label v-if="preview.missingFiles.length" class="check"><input type="checkbox" v-model="allowMissing"> Import affected rules as disabled</label>
+        <div class="pg-scroll"><table><thead><tr><th>Operation</th><th>Name</th><th>Method and path</th></tr></thead>
+          <tbody><tr v-for="(item,i) in preview.actions" :key="i"><td>{{ item.action }}</td><td>{{ item.name }}</td><td><code>{{ item.method }} {{ item.path }}</code></td></tr></tbody>
+        </table></div>
+        <button class="primary" :disabled="busy || (preview.missingFiles.length && !allowMissing)" @click="apply">Apply import</button>
+      </div>
+    </section>
+  </main>
+</template>
+<script>
+export default {
+    mixins:[pg],
+    data:() => ({
+        info:null, values:{}, redacted:'', variables:'{}', document:null, mode:'merge', duplicates:'skip', preview:null, allowMissing:false,
+        numbers:[
+            {key:'retentionDays',label:'Retention (days)',min:1}, {key:'maxEntries',label:'Maximum history entries',min:10},
+            {key:'logBodyBytes',label:'Logged payload limit (bytes)',min:0}, {key:'uploadBytes',label:'Upload limit (bytes)',min:1},
+            {key:'chunkBytes',label:'Chunk limit (bytes)',min:1}
+        ]
+    }),
+    watch:{ mode() { this.preview=null }, duplicates() { this.preview=null } },
+    computed:{
+        security() {
+            const config = this.info
+            return [
+                ['Default API authentication',config.apiAuth?'Required':'Anonymous allowed'], ['Request limit (bytes)',number(config.requestBytes)],
+                ['Rate limit (requests/min)',number(config.rateLimit)], ['Concurrent requests',number(config.concurrent)],
+                ['Pending manual requests',number(config.maxPending)], ['Maximum configured delay (ms)',number(config.maxDelay)],
+                ['File storage ceiling (bytes)',number(config.maxStoredBytes)]
+            ].map(([label,value]) => ({label,value}))
+        }
+    },
+    methods:{
+        async load() {
+            this.info = await request('/settings')
+            this.values = {...this.info.settings}
+            this.redacted = this.values.redacted.join(', ')
+            this.variables = pretty(this.values.variables)
+        },
+        async save() { await this.act(async () => {
+            await request('/settings','PUT',{...this.values,redacted:this.redacted.split(',').map(item=>item.trim()).filter(Boolean),variables:JSON.parse(this.variables)})
+            await this.load()
+        }, 'Settings saved') },
+        async exportConfig() { await this.act(async () => { this.saveJSON('playground-config-v1.json',await request('/config')) }, 'Configuration downloaded') },
+        async restore() { await this.act(async () => { const items = await request('/examples','POST'); this.notice = items.length+' examples restored' }) },
+        async readConfig(event) {
+            const file = event.target.files[0]
+            this.preview = this.document = null
+            this.allowMissing = false
+            if (file) await this.act(async () => {
+                if (file.size > 4*1024*1024) throw new Error('Configuration document exceeds 4 MiB')
+                this.document = JSON.parse(await file.text())
+            }, 'Configuration loaded. Preview it before applying.')
+        },
+        payload(preview) { return {document:this.document,mode:this.mode,duplicates:this.duplicates,allowMissing:this.allowMissing,preview} },
+        async inspect() { await this.act(async () => { this.preview = await request('/config/import','POST',this.payload(true)) }) },
+        async apply() {
+            if (this.mode==='replace' && !window.confirm('Replace all endpoints and discard their queued responses?')) return
+            await this.act(async () => { await request('/config/import','POST',this.payload(false)); this.preview=null }, 'Configuration imported')
+        }
+    }
+}
+</script>

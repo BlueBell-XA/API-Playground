@@ -1,0 +1,298 @@
+'use strict';
+
+const { randomInt, randomUUID } = require('node:crypto');
+const { pipeline } = require('node:stream/promises');
+const { setTimeout: wait } = require('node:timers/promises');
+const { contentTypes, methods } = require('./model');
+const { chunk, range, readSlice, withFile } = require('./files');
+const { HttpError, body, equal, lookup, parseJSON, parseTarget, redactor, render } = require('./http-utils');
+
+function routeParams(pattern, path) {
+    const expected = pattern.split('/');
+    const actual = path.split('/');
+    const params = Object.create(null);
+    for (const [i, segment] of expected.entries()) {
+        if (segment.startsWith('*')) {
+            if (i >= actual.length) return null;
+            params[segment.slice(1)] = actual.slice(i).join('/');
+            return params;
+        }
+        if (segment.startsWith(':') && actual[i]) params[segment.slice(1)] = actual[i];
+        else if (segment !== actual[i]) return null;
+    }
+    return expected.length === actual.length ? params : null;
+}
+
+function matches(rule, request, bytes, json, target) {
+    return Object.entries(rule.query).every(([key, value]) => target.query.getAll(key).includes(value)) &&
+        Object.entries(rule.headers).every(([key, value]) => request.headers[key.toLowerCase()] === value) &&
+        Object.entries(rule.json).every(([key, value]) => lookup(json, key) === value) &&
+        (rule.raw === undefined || bytes.equals(Buffer.from(rule.raw))) &&
+        (rule.rawBase64 === undefined || bytes.equals(Buffer.from(rule.rawBase64, 'base64')));
+}
+
+function includesFault(fault, count) {
+    if (!fault.enabled) return false;
+    if ((fault.every || fault.numbers.length) && !(fault.numbers.includes(count) || (fault.every && count % fault.every === 0))) return false;
+    return randomInt(100) < fault.chance;
+}
+
+function createDispatcher(store, config) {
+    const pending = new Map();
+    const active = new Set();
+    const defaultResponse = { mode: 'empty', headers: {}, delayMs: 0 };
+    let windowStarted = Date.now();
+    let windowCount = 0;
+    let lastPrune = 0;
+
+    function record(entry, settings, completed = false) {
+        try {
+            store.record(entry);
+            if (completed) store.count(entry.status);
+            if (Date.now() - lastPrune > 1000) {
+                store.prune(settings);
+                lastPrune = Date.now();
+            }
+        } catch {
+            console.error('Could not persist request history');
+        }
+    }
+
+    function manuallyRespond(entry, reply, signal) {
+        if (pending.size >= config.pendingLimit) throw new HttpError(503, 'Pending response limit reached');
+        return new Promise(resolve => {
+            const expiresAt = new Date(Date.now() + reply.timeoutMs).toISOString();
+            const disconnected = () => finish(null, 'disconnected');
+            function finish(value, outcome) {
+                clearTimeout(timer);
+                signal.removeEventListener('abort', disconnected);
+                pending.delete(entry.id);
+                entry.manual = outcome;
+                resolve(value);
+            }
+            const timer = setTimeout(() => finish(reply.fallback, 'timed-out'), reply.timeoutMs);
+            pending.set(entry.id, {
+                entry, expiresAt,
+                active: () => !signal.aborted,
+                deliver: value => new Promise(resolveDelivery => {
+                    entry.resolveDelivery = resolveDelivery;
+                    finish(value, 'submitted');
+                })
+            });
+            signal.addEventListener('abort', disconnected, { once: true });
+            if (signal.aborted) disconnected();
+        });
+    }
+
+    async function dispatch(req, res) {
+        const target = parseTarget(req.url);
+        if (!req.url.startsWith('/api/')) {
+            res.writeHead(404, { 'cache-control': 'no-store' }).end();
+            return;
+        }
+        if (Date.now() - windowStarted >= 60000) {
+            windowStarted = Date.now();
+            windowCount = 0;
+        }
+        windowCount++;
+        if (active.size >= config.concurrent || windowCount > config.rateLimit) {
+            res.writeHead(429, { 'retry-after': '1', 'connection': 'close' }).end();
+            return;
+        }
+        const started = performance.now();
+        const settings = store.config();
+        const scrub = redactor(settings.redacted, [config.apiKey, config.adminPassword, config.credentialSecret]);
+        const queryPairs = [...(target?.query ?? [])].flatMap(([name, value]) => Object.entries(scrub.value({ [name]: value })));
+        const entry = {
+            id: randomUUID(), time: new Date().toISOString(), method: req.method,
+            path: scrub.value(target?.path ?? req.url.split('?')[0]),
+            query: scrub.value(Object.fromEntries(target?.query ?? [])),
+            queryPairs,
+            requestHeaders: scrub.value(req.headers), requestType: scrub.value(req.headers['content-type'] || ''),
+            requestBytes: 0, responseBytes: 0, state: 'receiving'
+        };
+        const controller = new AbortController();
+        const { signal } = controller;
+        active.add(controller);
+        res.once('close', () => { if (!res.writableFinished) controller.abort(); });
+        const logPreview = (bytes, type, size) => scrub.preview(bytes, type, settings.logBodyBytes, size);
+        const delay = async ms => { if (ms) await wait(ms, undefined, { signal }); };
+
+        function startResponse(status, headers, size, preview) {
+            const hasBody = ![204, 205, 304].includes(status);
+            const actual = hasBody ? size : 0;
+            const output = { ...headers, 'cache-control': 'no-store' };
+            if (hasBody || status === 205) output['content-length'] = actual;
+            if (req.method === 'HEAD') entry.responseBytes = 0;
+            else entry.responseBytes = actual;
+            entry.status = status;
+            entry.responseHeaders = scrub.value(output);
+            entry.responseBody = logPreview(entry.responseBytes ? preview : Buffer.alloc(0), output['content-type'], entry.responseBytes);
+            res.writeHead(status, output);
+            return hasBody && req.method !== 'HEAD';
+        }
+
+        function send(status, headers, bytes) {
+            res.end(startResponse(status, headers, bytes.length, bytes) ? bytes : undefined);
+        }
+
+        try {
+            if (!target) throw new HttpError(400, 'Invalid API path');
+            if (!methods.includes(req.method)) {
+                res.setHeader('allow', methods.join(', '));
+                throw new HttpError(405, 'Unsupported method');
+            }
+            const bytes = await body(req, config.requestBytes);
+            entry.requestBytes = bytes.length;
+            const type = req.headers['content-type'] || 'application/octet-stream';
+            const json = /json/i.test(type) ? parseJSON(bytes.toString()) : undefined;
+            entry.requestBody = logPreview(bytes, type);
+            let params;
+            const rule = store.endpoints().find(item => {
+                if (!item.enabled || item.method !== req.method) return false;
+                params = routeParams(item.path, target.path);
+                return params && matches(item.match, req, bytes, json, target);
+            });
+            if (rule?.auth === 'required' || (config.apiAuth && rule?.auth !== 'none')) {
+                const bearer = /^Bearer ([^\s]+)$/i.exec(req.headers.authorization || '')?.[1];
+                const supplied = req.headers['x-api-key'] || bearer || '';
+                if (!config.apiKey || !equal(supplied, config.apiKey)) throw new HttpError(401, 'Invalid API credentials');
+            }
+            if (!rule) throw new HttpError(404, 'No matching endpoint');
+            entry.endpointId = rule.id;
+            entry.endpoint = scrub.value(rule.name);
+            entry.rule = rule.id;
+            const { hits, sequence, queued } = store.hit(rule.id);
+            let reply = queued || rule.response;
+            let fault = includesFault(rule.fault, hits) ? rule.fault : null;
+            if (fault) entry.fault = fault.action === 'none' ? 'random-delay' : fault.action;
+            await delay(Math.min(config.delayLimit, reply.delayMs + (fault ? randomInt(fault.minDelayMs, fault.maxDelayMs + 1) : 0)));
+            if (fault?.action === 'no-response') await delay(fault.timeoutMs);
+            if (fault?.action === 'no-response' || fault?.action === 'disconnect') {
+                entry.state = 'terminated';
+                res.destroy();
+                return;
+            }
+            if (reply.mode === 'manual' && fault?.action !== 'error') {
+                entry.state = 'pending';
+                record(entry, settings);
+                reply = await manuallyRespond(entry, reply, signal);
+                if (!reply) return;
+                await delay(reply.delayMs);
+            }
+            if (reply.mode === 'sequence' || reply.mode === 'random') {
+                const index = reply.mode === 'sequence' ? Math.floor(sequence / reply.repeat) % reply.steps.length : randomInt(reply.steps.length);
+                entry.step = index + 1;
+                reply = reply.steps[index];
+                await delay(reply.delayMs);
+            }
+            if (fault?.action === 'error') reply = { ...defaultResponse, mode: 'text', body: fault.body, status: fault.status, contentType: fault.contentType };
+            signal.throwIfAborted();
+            const file = reply.fileId && store.file(reply.fileId);
+            if (reply.fileId && !file) throw new HttpError(404, 'Selected file is unavailable');
+            const safeRequest = scrub.value({ method: req.method, path: target.path, params, query: Object.fromEntries(target.query), headers: req.headers, body: json });
+            const context = {
+                request: safeRequest, params: safeRequest.params, query: safeRequest.query,
+                headers: safeRequest.headers, body: safeRequest.body, now: new Date().toISOString(),
+                id: entry.id, counter: hits, vars: settings.variables,
+                file: file && { ...file, chunkSize: reply.chunkSize, chunkCount: Math.ceil(file.size / reply.chunkSize) }
+            };
+            const headers = Object.fromEntries(Object.entries(reply.headers).map(([name, value]) => [name, render(value, context, name)]));
+            const typeHeader = fault?.action === 'content-type' ? fault.contentType : reply.contentType || headers['content-type'] || (reply.mode === 'chunk' && reply.encoding === 'json' ? 'application/json' : contentTypes[reply.mode]);
+            if (typeHeader) headers['content-type'] = render(typeHeader, context, 'content-type');
+            let status = reply.status;
+            let output = Buffer.alloc(0);
+            if (fault?.action === 'malformed') output = Buffer.from(fault.body || '{"incomplete":');
+            else if (fault?.action !== 'empty' && file && ['file', 'chunk'].includes(reply.mode)) {
+                await withFile(store.filePath(file.id), async handle => {
+                    let start = 0;
+                    let length = file.size;
+                    if (reply.mode === 'file') {
+                        headers['accept-ranges'] = 'bytes';
+                        if (req.headers.range && reply.status === 200 && ['GET', 'HEAD'].includes(req.method)) {
+                            const bounds = range(req.headers.range, file.size);
+                            if (!bounds) {
+                                headers['content-range'] = 'bytes */' + file.size;
+                                send(416, headers, output);
+                                return;
+                            }
+                            const [first, last] = bounds;
+                            start = first;
+                            length = last - first + 1;
+                            status = 206;
+                        }
+                    }
+                    let selection;
+                    if (reply.mode === 'chunk') {
+                        selection = chunk(reply, target.query, params, file, settings.chunkBytes);
+                        ({ start, length } = selection);
+                    }
+                    if (fault?.action === 'truncate') length = Math.min(length, fault.bytes);
+                    if (status === 206) {
+                        if (!length) { send(200, headers, output); return; }
+                        headers['content-range'] = 'bytes ' + start + '-' + (start + length - 1) + '/' + file.size;
+                    }
+                    if (selection) {
+                        let segment = await readSlice(handle, start, length);
+                        if (fault?.action === 'corrupt' && segment.length) segment[0] ^= 1;
+                        if (reply.encoding === 'base64') segment = Buffer.from(segment.toString('base64'));
+                        if (reply.encoding === 'json') segment = Buffer.from(JSON.stringify({ offset: start, length, index: selection.index, data: segment.toString('base64') }));
+                        send(status, headers, segment);
+                        return;
+                    }
+                    const corrupt = fault?.action === 'corrupt' && length > 0;
+                    const preview = await readSlice(handle, start, Math.min(length, Math.max(Number(corrupt), settings.logBodyBytes + 512)));
+                    if (corrupt) preview[0] ^= 1;
+                    if (!startResponse(status, headers, length, preview) || !length) { res.end(); return; }
+                    let streamStart = start;
+                    if (corrupt) { res.write(preview.subarray(0, 1)); streamStart++; }
+                    if (streamStart < start + length) {
+                        await pipeline(handle.createReadStream({ start: streamStart, end: start + length - 1, autoClose: false }), res, { signal });
+                    } else res.end();
+                });
+                entry.state = 'responding';
+                return;
+            } else if (reply.mode === 'binary' && fault?.action !== 'empty') output = Buffer.from(reply.body, 'base64');
+            else if (reply.mode !== 'empty' && fault?.action !== 'empty') output = Buffer.from(render(reply.body, context));
+            if (fault?.action === 'truncate') output = output.subarray(0, fault.bytes);
+            if (fault?.action === 'corrupt' && output.length) output[0] ^= 1;
+            send(status, headers, output);
+            entry.state = 'responding';
+        } catch (error) {
+            if (!signal.aborted && !res.destroyed && !res.headersSent) {
+                const status = error instanceof HttpError ? error.status : 500;
+                if (status === 500) console.error('API request failed');
+                send(status, { 'content-type': 'application/json' }, Buffer.from(JSON.stringify({ error: status === 500 ? 'Internal error' : error.message })));
+                entry.state = 'responding';
+            } else if (!res.destroyed) res.destroy();
+        } finally {
+            if (!res.writableFinished && !res.destroyed) {
+                await new Promise(resolve => {
+                    res.once('finish', resolve);
+                    res.once('close', resolve);
+                });
+            }
+            active.delete(controller);
+            if (entry.state !== 'terminated') entry.state = res.writableFinished ? 'completed' : 'disconnected';
+            if (entry.manual === 'submitted') entry.manual = res.writableFinished ? 'delivered' : 'disconnected';
+            const resolveDelivery = entry.resolveDelivery;
+            delete entry.resolveDelivery;
+            entry.latencyMs = Math.round(performance.now() - started);
+            record(entry, settings, true);
+            resolveDelivery?.(entry.manual);
+        }
+    }
+
+    return {
+        dispatch,
+        pending: () => [...pending.values()].map(({ entry, expiresAt }) => ({ ...entry, expiresAt })),
+        deliver(id, reply) {
+            const item = pending.get(id);
+            if (!item?.active()) throw new HttpError(409, 'The client is no longer waiting');
+            return item.deliver(reply);
+        },
+        stop: () => { for (const controller of active) controller.abort(); }
+    };
+}
+
+module.exports = { createDispatcher };

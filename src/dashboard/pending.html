@@ -1,0 +1,57 @@
+<template>
+  <main class="pg">
+    <header class="pg-head"><div><h1>Pending Requests</h1><p>Respond to a client while its HTTP connection is open.</p></div><button @click="poll">Refresh</button></header>
+    <p v-if="error" class="pg-message pg-error" role="alert">{{ error }}</p><p v-if="notice" class="pg-message" role="status">{{ notice }}</p>
+    <div class="pg-split">
+      <section class="pg-card">
+        <h2>Awaiting a response</h2><p v-if="!items.length" class="pg-muted">No requests are waiting. Enable Manual mode on an endpoint and send it a request.</p>
+        <button v-for="item in items" :key="item.id" class="pg-row" :aria-pressed="selected?.id===item.id" @click="select(item)">{{ item.method }} <code>{{ item.path }}</code><span class="pg-muted">Expires {{ utc(item.expiresAt) }} UTC</span></button>
+      </section>
+      <div v-if="selected">
+        <section class="pg-card"><h2>Incoming request</h2><dl>
+          <dt>ID</dt><dd><code>{{ selected.id }}</code></dd>
+          <dt>Endpoint</dt><dd>{{ selected.endpoint }} · <code>{{ selected.method }} {{ selected.path }}</code></dd>
+          <dt>Received (UTC)</dt><dd>{{ utc(selected.time) }}</dd>
+          <dt>Connection</dt><dd>{{ available ? 'Waiting until '+utc(selected.expiresAt)+' UTC' : outcome }}</dd>
+        </dl><h3>Request details</h3><pre>{{ pretty({headers:selected.requestHeaders,query:selected.query,body:selected.requestBody}) }}</pre></section>
+        <form class="pg-card" @submit.prevent="respond">
+          <h2>Manual response</h2>
+          <div class="pg-grid"><label>Status<input v-model.number="reply.status" type="number" min="200" max="599" required></label>
+            <label>Mode<select v-model="reply.mode"><option value="json">JSON</option><option value="text">Text</option><option value="xml">XML</option><option value="html">HTML</option><option value="binary">Binary (base64)</option><option value="empty">Empty</option></select></label>
+            <label>Content type<input v-model="reply.contentType" placeholder="Use mode default"></label></div>
+          <label>Response headers (JSON object)<textarea v-model="headers"></textarea></label>
+          <label v-if="reply.mode!=='empty'">Body<textarea v-model="reply.body"></textarea></label>
+          <button class="primary" :disabled="busy || !available">Send response</button>
+        </form>
+      </div>
+    </div>
+  </main>
+</template>
+<script>
+export default {
+    mixins:[pg],
+    data:() => ({ live:true, items:[], selected:null, reply:{}, headers:'{}', outcome:'' }),
+    computed:{ available() { return this.items.some(item => item.id===this.selected?.id) } },
+    methods:{
+        async load() {
+            this.items = await request('/pending')
+            if (this.selected && !this.available && !this.outcome) {
+                try {
+                    const entry = await request('/history/'+this.selected.id)
+                    this.outcome = entry.manual || entry.state
+                } catch { this.outcome = 'Client no longer waiting' }
+            }
+        },
+        select(item) { this.selected = item; this.reply = {status:200,mode:'json',contentType:'',body:'{}'}; this.headers='{}'; this.outcome='' },
+        async respond() {
+            await this.act(async () => {
+                try {
+                    const result = await request('/pending/'+this.selected.id,'POST',{ ...this.reply,headers:JSON.parse(this.headers) })
+                    this.outcome = result.state
+                    if (result.state !== 'delivered') throw new Error('Response delivery ended with state '+result.state)
+                } finally { await this.load() }
+            }, 'Response written to the client connection')
+        }
+    }
+}
+</script>

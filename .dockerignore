@@ -1,0 +1,15 @@
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!LICENSE
+!THIRD-PARTY.md
+!src/
+!src/**
+**/.env*
+**/*.sqlite*
+**/*.db*
+**/*.bin
+**/*.key
+**/*.pem
+**/*.log

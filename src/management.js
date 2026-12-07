@@ -1,0 +1,252 @@
+'use strict';
+
+const { unlink } = require('node:fs/promises');
+const { integer } = require('./config');
+const { HttpError, body, parseJSON, parseTarget, redactor, sendJSON } = require('./http-utils');
+const { download, metadata, upload } = require('./files');
+const { check, choice, distribution, endpoint, examples, fileRefs, object, response, settings, uuid } = require('./model');
+
+const endpointLimit = 500;
+const jsonLimit = 4 * 1024 ** 2;
+const key = rule => JSON.stringify([rule.method, rule.path, rule.name]);
+
+function management(app, store, dispatcher, config, version) {
+    let uploading = false;
+    const route = (method, path, handler) => app[method]('/manage' + path, async (req, res) => {
+        try {
+            const result = await handler(req, res);
+            if (!res.headersSent) sendJSON(res, 200, result);
+        } catch (error) {
+            if (res.headersSent) { res.destroy(); return; }
+            const known = error instanceof HttpError;
+            const safe = known || error.code === undefined || error.code === 'ERR_INVALID_CHAR' || error.code === 'ERR_INVALID_HTTP_TOKEN';
+            if (!safe) console.error('Management operation failed');
+            sendJSON(res, known ? error.status : safe ? 400 : 500, { error: safe ? error.message : 'Internal error' });
+        }
+    });
+    async function json(req) {
+        if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) throw new HttpError(415, 'Expected application/json');
+        return object(parseJSON((await body(req, jsonLimit)).toString()), 'Request');
+    }
+    const getEndpoint = req => {
+        const item = store.endpoint(Number(req.params.id));
+        if (!item) throw new HttpError(404, 'Endpoint not found');
+        return item;
+    };
+    const getFile = req => {
+        const id = req.params.id;
+        const file = uuid.test(id) && store.file(id);
+        if (!file) throw new HttpError(404, 'File not found');
+        return file;
+    };
+    const ensureRefs = reply => {
+        for (const id of fileRefs(reply)) check(store.file(id), 'Missing file ' + id);
+    };
+    const create = item => {
+        if (store.endpoints().length >= endpointLimit) throw new HttpError(409, 'Endpoint capacity reached');
+        return store.endpoint(store.create(item));
+    };
+
+    route('get', '/overview', () => ({
+        status: 'Ready', ...store.totals(), storageBytes: store.used(),
+        activeEndpoints: store.endpoints().filter(item => item.enabled).length,
+        uploadedFiles: store.files().length, pending: dispatcher.pending().length,
+        recent: store.history({ limit: 12 }), traffic: store.traffic()
+    }));
+    route('get', '/endpoints', () => store.endpoints());
+    route('post', '/endpoints', async req => {
+        const item = endpoint(await json(req), config);
+        ensureRefs(item.response);
+        return create(item);
+    });
+    route('put', '/endpoints/:id', async req => {
+        const item = endpoint(await json(req), config);
+        const { id } = getEndpoint(req);
+        ensureRefs(item.response);
+        store.update(id, item);
+        return store.endpoint(id);
+    });
+    route('patch', '/endpoints/:id', async req => {
+        const data = await json(req);
+        const item = getEndpoint(req);
+        check(typeof data.enabled === 'boolean', 'Provide an enabled boolean');
+        store.update(item.id, endpoint({ ...item, enabled: data.enabled }, config));
+        return store.endpoint(item.id);
+    });
+    route('post', '/endpoints/:id/duplicate', req => {
+        const original = getEndpoint(req);
+        return create(endpoint({ ...original, name: original.name.slice(0, 113) + ' (copy)', enabled: false }, config));
+    });
+    route('post', '/endpoints/:id/reset', req => {
+        store.reset(getEndpoint(req).id);
+        return { ok: true };
+    });
+    route('delete', '/endpoints/:id', req => {
+        store.deleteEndpoint(getEndpoint(req).id);
+        return { ok: true };
+    });
+    route('get', '/endpoints/:id/queue', req => store.queued(getEndpoint(req).id));
+    route('post', '/endpoints/:id/queue', async req => {
+        const item = response(await json(req), config, 2);
+        const { id } = getEndpoint(req);
+        ensureRefs(item);
+        check(store.queued(id).length < 100, 'Endpoint queue is full');
+        store.queue(id, item);
+        return store.queued(id);
+    });
+    route('delete', '/endpoints/:id/queue/:item', req => {
+        check(store.cancelQueued(getEndpoint(req).id, Number(req.params.item)), 'Queue item no longer exists');
+        return { ok: true };
+    });
+    route('post', '/test', async req => {
+        const input = await json(req);
+        check(typeof input.path === 'string' && parseTarget(input.path), 'Expected a concrete /api/ path');
+        const method = choice(input.method, ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'], 'HTTP method');
+        const headers = new Headers(object(input.headers ?? {}, 'Request headers'));
+        for (const name of ['host', 'content-length', 'transfer-encoding', 'connection', 'upgrade']) headers.delete(name);
+        if (config.apiKey) headers.set('x-api-key', config.apiKey);
+        const result = await fetch('http://127.0.0.1:' + config.apiPort + input.path, {
+            method, headers, redirect: 'manual', signal: AbortSignal.timeout(130000),
+            body: ['GET', 'HEAD'].includes(method) ? undefined : input.body
+        }).catch(() => { throw new HttpError(502, 'The test request disconnected or timed out'); });
+        await result.body?.cancel();
+        const scrub = redactor(store.config().redacted, [config.apiKey, config.adminPassword, config.credentialSecret]);
+        return { status: result.status, headers: scrub.value(Object.fromEntries(result.headers)) };
+    });
+    route('get', '/history', req => {
+        const query = {};
+        for (const name of ['search', 'method', 'status', 'endpointId', 'from', 'to', 'before']) {
+            if (req.query[name] !== undefined) {
+                check(typeof req.query[name] === 'string' && req.query[name].length <= 256, 'Invalid history filter ' + name);
+                query[name] = req.query[name];
+            }
+        }
+        return store.history(query);
+    });
+    route('get', '/history/:id', req => {
+        const item = store.log(req.params.id);
+        if (!item) throw new HttpError(404, 'History item not found');
+        return item;
+    });
+    route('post', '/history/export', async req => {
+        const { ids } = await json(req);
+        check(Array.isArray(ids) && ids.length <= 100 && ids.every(id => typeof id === 'string' && uuid.test(id)), 'Select up to 100 history entries');
+        return ids.map(id => store.log(id)).filter(Boolean);
+    });
+    route('delete', '/history', () => { store.clearHistory(); return { ok: true }; });
+    route('get', '/pending', () => dispatcher.pending());
+    route('post', '/pending/:id', async req => {
+        const reply = response(await json(req), config, 2);
+        ensureRefs(reply);
+        return { state: await dispatcher.deliver(req.params.id, reply) };
+    });
+    route('get', '/files', () => store.files().map(file => ({ ...file, references: store.references(file.id) })));
+    route('post', '/files', async req => {
+        if (uploading) throw new HttpError(429, 'Another upload is in progress');
+        if (req.headers['content-type'] !== 'application/octet-stream') throw new HttpError(415, 'Expected raw binary upload');
+        uploading = true;
+        try {
+            const limit = Math.min(store.config().uploadBytes, config.maxFiles - store.used());
+            if (limit < 1) throw new HttpError(507, 'File storage capacity reached');
+            return await upload(req, store, limit);
+        } finally {
+            uploading = false;
+        }
+    });
+    route('put', '/files/:id', async req => {
+        const input = await json(req);
+        const { id, size, ...existing } = getFile(req);
+        store.editFile(id, { ...existing, ...metadata(input, existing.displayName) });
+        return store.file(id);
+    });
+    route('get', '/files/:id/download', async (req, res) => {
+        const file = getFile(req);
+        const encoded = encodeURIComponent(file.filename).replace(/['()*]/g, character => '%' + character.charCodeAt(0).toString(16));
+        res.set('content-type', 'application/octet-stream');
+        res.set('content-length', String(file.size));
+        res.set('content-disposition', "attachment; filename*=UTF-8''" + encoded);
+        await download(res, store.filePath(file.id), file.size);
+    });
+    route('delete', '/files/:id', async req => {
+        const { id } = getFile(req);
+        const refs = store.references(id);
+        if (refs.length && req.query.confirm !== 'true') throw new HttpError(409, 'File is referenced by endpoints ' + refs.join(', '));
+        store.deleteFile(id);
+        await unlink(store.filePath(id)).catch(error => {
+            if (!['ENOENT', 'EPERM', 'EBUSY'].includes(error.code)) throw error;
+        });
+        return { ok: true };
+    });
+    route('get', '/settings', () => ({
+        settings: store.config(), maxima: config.defaults, version,
+        build: process.env.PLAYGROUND_BUILD || 'local', apiAuth: config.apiAuth,
+        requestBytes: config.requestBytes, rateLimit: config.rateLimit, concurrent: config.concurrent,
+        maxPending: config.pendingLimit, maxDelay: config.delayLimit, maxStoredBytes: config.maxFiles
+    }));
+    route('put', '/settings', async req => {
+        const value = settings(await json(req), config);
+        store.saveSettings(value);
+        store.prune(value);
+        return value;
+    });
+    function restore(items) {
+        return store.transaction(() => {
+            const existing = new Set(store.endpoints().map(key));
+            return items.map(item => endpoint(item, config)).filter(item => !existing.has(key(item))).map(create);
+        });
+    }
+    route('post', '/examples', () => restore(examples));
+    route('post', '/examples/distribution', async req => {
+        const { fileId } = await json(req);
+        check(typeof fileId === 'string' && uuid.test(fileId) && store.file(fileId), 'Select an uploaded file');
+        return restore(distribution(fileId));
+    });
+    route('get', '/config', () => {
+        const scrub = redactor(store.config().redacted, [config.apiKey, config.adminPassword, config.credentialSecret]);
+        return {
+            schemaVersion: 1,
+            endpoints: store.endpoints().map(({ id, hits, sequence, ...item }) => scrub.value(item))
+        };
+    });
+    route('post', '/config/import', async req => {
+        const { document, mode = 'merge', duplicates = 'skip', preview = true, allowMissing = false } = await json(req);
+        object(document, 'Configuration document');
+        check(document.schemaVersion === 1, 'Unsupported configuration schema version');
+        check(Object.keys(document).every(name => ['schemaVersion', 'endpoints'].includes(name)), 'Unexpected configuration property');
+        check(Array.isArray(document.endpoints) && document.endpoints.length <= endpointLimit, 'Provide an endpoint list of up to ' + endpointLimit);
+        choice(mode, ['merge', 'replace'], 'import mode');
+        choice(duplicates, ['skip', 'update', 'keep'], 'duplicate policy');
+        check(typeof preview === 'boolean' && typeof allowMissing === 'boolean', 'Invalid import flags');
+        const rules = document.endpoints.map((item, index) => {
+            try { return endpoint(item, config); } catch (error) { throw new HttpError(400, 'Endpoint ' + (index + 1) + ': ' + error.message); }
+        });
+        const missingFiles = [...new Set(rules.flatMap(item => fileRefs(item.response)))].filter(id => !store.file(id));
+        const plan = () => {
+            const known = new Map(mode === 'merge' ? store.endpoints().map(item => [key(item), item.id]) : []);
+            const actions = [];
+            for (const rule of rules) {
+                const existing = known.get(key(rule));
+                let action = existing === undefined || duplicates === 'keep' ? 'create' : duplicates;
+                if (action === 'update' && existing === null) action = 'skip';
+                actions.push({ rule, existing, action });
+                if (action === 'create') known.set(key(rule), null);
+            }
+            return actions;
+        };
+        const actions = plan();
+        const result = { missingFiles, actions: actions.map(({ rule, action }) => ({ name: rule.name, method: rule.method, path: rule.path, action })) };
+        if (preview) return result;
+        if (missingFiles.length && !allowMissing) throw new HttpError(409, 'Import references missing files. Review the preview.');
+        store.transaction(() => {
+            if (mode === 'replace') store.clearEndpoints();
+            for (const { rule, existing, action } of actions) {
+                if (fileRefs(rule.response).some(id => missingFiles.includes(id))) rule.enabled = false;
+                if (action === 'create') create(rule);
+                if (action === 'update') store.update(existing, rule);
+            }
+        });
+        return result;
+    });
+}
+
+module.exports = { management };

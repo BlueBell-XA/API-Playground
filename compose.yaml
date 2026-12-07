@@ -1,0 +1,72 @@
+name: api-playground
+services:
+  app:
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.0.0}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    environment:
+      ADMIN_USERNAME: ${ADMIN_USERNAME:?Set ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+      NODE_RED_CREDENTIAL_SECRET: ${NODE_RED_CREDENTIAL_SECRET:?Set NODE_RED_CREDENTIAL_SECRET}
+      API_KEY: ${API_KEY:-}
+      API_AUTH_ENABLED: ${API_AUTH_ENABLED:-true}
+      TZ: ${TZ:-Etc/UTC}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-7}
+      LOG_MAX_ENTRIES: ${LOG_MAX_ENTRIES:-5000}
+      LOG_MAX_BODY_BYTES: ${LOG_MAX_BODY_BYTES:-4096}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-33554432}
+      MAX_CHUNK_BYTES: ${MAX_CHUNK_BYTES:-262144}
+      MAX_STORED_FILE_BYTES: ${MAX_STORED_FILE_BYTES:-1073741824}
+      MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-1048576}
+      MAX_REQUESTS_PER_MINUTE: ${MAX_REQUESTS_PER_MINUTE:-1200}
+      MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-48}
+      MAX_PENDING_REQUESTS: ${MAX_PENDING_REQUESTS:-16}
+      MAX_RESPONSE_DELAY_MS: ${MAX_RESPONSE_DELAY_MS:-30000}
+    ports:
+      - "${ADMIN_BIND:-127.0.0.1}:${ADMIN_PORT:-1880}:1880"
+    volumes:
+      - playground-data:/data
+    networks: [origin, control]
+  ingress:
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.0.0}
+    command: ["node", "src/ingress.js"]
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:net').connect(8080,'127.0.0.1').once('connect',function(){this.end()})"]
+      interval: 15s
+      timeout: 3s
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8080}:8080"
+    networks: [origin, edge]
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    profiles: [tunnel]
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      ingress:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [edge]
+networks:
+  origin:
+    internal: true
+  control: {}
+  edge: {}
+volumes:
+  playground-data: {}

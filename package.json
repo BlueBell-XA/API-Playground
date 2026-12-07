@@ -1,0 +1,37 @@
+{
+  "name": "api-playground",
+  "version": "1.0.0",
+  "description": "Self-hosted API test endpoint and binary delivery console",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/runtime.test.js",
+    "start": "node src/server.js",
+    "test:browser": "playwright test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BlueBell-XA/API-Playground.git"
+  },
+  "license": "MIT",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/BlueBell-XA/API-Playground/issues"
+  },
+  "homepage": "https://github.com/BlueBell-XA/API-Playground#readme",
+  "engines": {
+    "node": ">=24.14.1 <25"
+  },
+  "dependencies": {
+    "@flowfuse/node-red-dashboard": "1.39.0",
+    "express": "4.22.3",
+    "node-red": "5.0.10"
+  },
+  "overrides": {
+    "@node-red/editor-api": { "ws": "7.5.14" },
+    "@node-red/nodes": { "ws": "7.5.14" },
+    "@node-red/registry": { "npm": "11.21.3", "tar": "8.1.5" }
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

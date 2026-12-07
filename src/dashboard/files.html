@@ -1,0 +1,82 @@
+<template>
+  <main class="pg">
+    <header class="pg-head"><div><h1>Files</h1><p>Store and distribute test binaries. Uploads are saved on this installation.</p></div><button @click="poll">Refresh</button></header>
+    <p v-if="error" class="pg-message pg-error" role="alert">{{ error }}</p><p v-if="notice" class="pg-message" role="status">{{ notice }}</p>
+    <form class="pg-card" @submit.prevent="sendUpload">
+      <h2>Upload binary</h2>
+      <label>Choose a file<input ref="picker" type="file" required @change="picked=$event.target.files[0]"></label>
+      <p v-if="limit" class="pg-muted">Upload limit {{ number(limit) }} bytes.</p>
+      <button class="primary" :disabled="!picked || busy">Upload</button>
+    </form>
+    <div class="pg-split">
+      <section class="pg-card">
+        <h2>Stored files</h2>
+        <p v-if="!files.length" class="pg-muted">No files uploaded.</p>
+        <button v-for="file in files" :key="file.id" class="pg-row" :aria-pressed="selected?.id===file.id" @click="select(file)">{{ file.displayName }}<span class="pg-muted">{{ number(file.size) }} bytes</span></button>
+      </section>
+      <form v-if="selected" class="pg-card" @submit.prevent="save">
+        <h2>File details</h2>
+        <label>Display name<input v-model="selected.displayName" required maxlength="200"></label>
+        <label>Version<input v-model="selected.version" maxlength="120"></label>
+        <label>Description<textarea v-model="selected.description" maxlength="2048"></textarea></label>
+        <dl><dt>Original filename</dt><dd>{{ selected.filename }}</dd><dt>Identifier</dt><dd><code>{{ selected.id }}</code></dd>
+          <dt>Size</dt><dd>{{ number(selected.size) }} bytes</dd><dt>Uploaded (UTC)</dt><dd>{{ utc(selected.uploadedAt) }}</dd>
+          <dt>SHA-256</dt><dd><code>{{ selected.sha256 }}</code></dd><dt>CRC32</dt><dd><code>{{ selected.crc32 }}</code></dd>
+          <dt>Referencing endpoints</dt><dd>{{ selected.references?.join(', ') || 'None' }}</dd></dl>
+        <div class="pg-actions">
+          <button class="primary" :disabled="busy">Save metadata</button>
+          <a class="pg-button" :href="'/manage/files/'+selected.id+'/download'">Download</a>
+          <button type="button" :disabled="busy" @click="examples">Create distribution examples</button>
+          <button type="button" class="danger" :disabled="busy" @click="remove">Delete file</button>
+        </div>
+        <p class="pg-muted">Select this file on an endpoint to configure content type, byte ranges or application-level chunks.</p>
+      </form>
+    </div>
+  </main>
+</template>
+<script>
+export default {
+    mixins:[pg],
+    data:() => ({ files:[], selected:null, picked:null, limit:0 }),
+    methods:{
+        async load() {
+            const [files, config] = await Promise.all([request('/files'),request('/settings')])
+            this.files = files
+            this.limit = config.settings.uploadBytes
+        },
+        select(file) { this.selected = {...file} },
+        async sendUpload() {
+            await this.act(async () => {
+                if (this.picked.size > this.limit) throw new Error('File exceeds the upload limit')
+                const result = await request('/files','POST',this.picked,{'content-type':'application/octet-stream','x-file-name':encodeURIComponent(this.picked.name)})
+                this.$refs.picker.value = ''
+                this.picked = null
+                await this.load()
+                this.select(this.files.find(file => file.id===result.id))
+            }, 'File uploaded and checksummed')
+        },
+        async save() {
+            await this.act(async () => {
+                const item = await request('/files/'+this.selected.id,'PUT',this.selected)
+                await this.load()
+                this.select(this.files.find(file => file.id===item.id))
+            }, 'Metadata saved')
+        },
+        async remove() {
+            const count = this.selected.references?.length || 0
+            if (!window.confirm(count ? 'This file is referenced by '+count+' endpoint(s). Delete it anyway?' : 'Permanently delete this file?')) return
+            await this.act(async () => {
+                await request('/files/'+this.selected.id+(count?'?confirm=true':''),'DELETE')
+                this.selected = null
+                await this.load()
+            }, 'File deleted')
+        },
+        async examples() {
+            await this.act(async () => {
+                const result = await request('/examples/distribution','POST',{fileId:this.selected.id})
+                if (!result.length) throw new Error('Distribution examples already exist. Edit or remove them on Endpoints.')
+            }, 'Distribution examples added on Endpoints')
+        }
+    }
+}
+</script>

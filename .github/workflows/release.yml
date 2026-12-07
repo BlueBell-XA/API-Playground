@@ -1,0 +1,170 @@
+name: Validate and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/bluebell-xa/api-playground
+  TRIVY: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+jobs:
+  test:
+    name: Runtime, Chromium and source scans
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.23.0'
+          cache: npm
+      - run: npm ci
+      - run: |
+          npm audit --omit=dev --json > "$RUNNER_TEMP/npm-audit.json" || true
+          node scripts/audit-gate.mjs < "$RUNNER_TEMP/npm-audit.json"
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+      - name: Check Compose documentation
+        run: |
+          sed -n '/^<!-- compose:start -->$/,/^<!-- compose:end -->$/{/^<!-- /d; /^~~~/d; p;}' README.md | diff -u compose.yaml -
+      - name: Scan source and Git history
+        run: |
+          scanner=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git archive --output="$RUNNER_TEMP/source.tar" HEAD
+          docker run --rm -v "$RUNNER_TEMP:/scan:ro" "$scanner" dir --max-archive-depth=1 --redact=100 /scan/source.tar
+          docker run --rm -v "$PWD:/repo:ro" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            "$scanner" git --log-opts="--all" --redact=100 /repo
+
+  image:
+    name: Test linux/${{ matrix.arch }} image
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.23.0'
+      - name: Build and run on native runner
+        run: |
+          docker buildx build --load --platform "linux/${{ matrix.arch }}" --provenance=false \
+            --build-arg "BUILD_REVISION=$GITHUB_SHA" -t playground-ci:tested .
+          node scripts/container-test.mjs playground-ci:tested
+      - name: Scan saved image for vulnerabilities and secrets
+        run: |
+          docker save -o "$RUNNER_TEMP/image.tar" playground-ci:tested
+          docker run --rm -v "$RUNNER_TEMP:/scan:ro" "$TRIVY" image \
+            --input /scan/image.tar --scanners secret --exit-code 1
+          docker run --rm -v "$RUNNER_TEMP:/scan:ro" "$TRIVY" image \
+            --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 7
+
+  publish:
+    name: Push tested manifests to GHCR
+    needs: [test, image]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-*
+          path: images
+      - name: Publish exact tested images and multi-platform index
+        id: manifest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" = "$(node -p 'require("./package.json").version')"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker load -i "images/image-$arch/image.tar"
+            docker tag playground-ci:tested "$IMAGE:sha-$GITHUB_SHA-$arch"
+            docker push "$IMAGE:sha-$GITHUB_SHA-$arch"
+          done
+          docker buildx imagetools create -t "$IMAGE:$version" -t "$IMAGE:sha-$GITHUB_SHA" \
+            "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$version" --format '{{.Manifest.Digest}}')"
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  anonymous:
+    name: Pull anonymously and verify clean deployment
+    needs: publish
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.23.0'
+      - name: Verify public image with empty Docker configuration
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          export DOCKER_CONFIG="$(mktemp -d)"
+          docker pull "$IMAGE@$DIGEST"
+          node scripts/container-test.mjs "$IMAGE@$DIGEST"
+
+  release:
+    name: Promote latest and publish GitHub release
+    needs: [publish, anonymous]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    concurrency:
+      group: api-playground-public-release
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          current="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          if [ -z "$current" ] || [ "$(printf '%s\n' "$current" "$GITHUB_REF_NAME" | sort -V | tail -1)" = "$GITHUB_REF_NAME" ]; then
+            docker buildx imagetools create --prefer-index=false -t "$IMAGE:latest" "$IMAGE@$DIGEST"
+          fi
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            printf 'Image: `%s@%s`\n\nPlatforms: `linux/amd64`, `linux/arm64`.\n\n' "$IMAGE" "$DIGEST" > "$RUNNER_TEMP/notes.md"
+            cat CHANGELOG.md >> "$RUNNER_TEMP/notes.md"
+            gh release create "$GITHUB_REF_NAME" compose.yaml --verify-tag --notes-file "$RUNNER_TEMP/notes.md"
+          fi

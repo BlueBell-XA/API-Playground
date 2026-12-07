@@ -1,0 +1,6 @@
+[
+  {"id":"playground","type":"tab","label":"API Playground"},
+  {"id":"dispatcher","type":"playground-dispatcher","z":"playground","name":"Dynamic API dispatcher","x":200,"y":100,"wires":[]},
+  {"id":"console","type":"ui-base","name":"API Playground","path":"/dashboard","appIcon":"","includeClientData":false,"acceptsClientConfig":[],"showPathInSidebar":false,"headerContent":"dashboard","navigationStyle":"fixed","titleBarStyle":"default","showReconnectNotification":true,"notificationDisplayTime":2,"showDisconnectNotification":true,"allowInstall":false},
+  {"id":"theme","type":"ui-theme","name":"Playground","colors":{"surface":"#202a3b","primary":"#4642bd","bgPage":"#f1f4f8","groupBg":"#ffffff","groupOutline":"#dce2ec"},"sizes":{"density":"compact","pagePadding":"24px","groupGap":"16px","groupBorderRadius":"8px","widgetGap":"12px"}}
+]
