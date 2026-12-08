@@ -8,6 +8,7 @@
         <label>Search<input type="search" v-model="filters.search" placeholder="Path, headers, or body"></label>
         <label>Method<select v-model="filters.method"><option value="">All</option><option v-for="method in methods" :key="method">{{ method }}</option></select></label>
         <label>Endpoint<select v-model="filters.endpointId"><option value="">All</option><option v-for="endpoint in endpoints" :key="endpoint.id" :value="endpoint.id">{{ endpoint.name }}</option></select></label>
+        <label>Authenticated device<select v-model="filters.deviceId"><option value="">All</option><option v-for="device in devices" :key="device.id" :value="device.id">{{ device.name || device.id.slice(0,16) }}</option></select></label>
         <label>Status<input v-model="filters.status" type="number" min="100" max="599" placeholder="All"></label>
         <label>From (UTC)<input v-model="filters.from" type="date"></label>
         <label>To (UTC)<input v-model="filters.to" type="date"></label>
@@ -23,7 +24,7 @@
           <tbody><tr v-for="row in rows" :key="row.id">
             <td><input type="checkbox" v-model="selected" :value="row.id" :aria-label="'Select '+row.id"></td>
             <td class="pg-time">{{ utc(row.time) }}</td>
-            <td class="pg-cell-path"><button class="pg-row" :aria-pressed="detail?.id===row.id" @click="inspect(row.id)">{{ row.method }} <code>{{ row.path }}</code></button></td>
+            <td class="pg-cell-path"><button class="pg-row" :aria-pressed="detail?.id===row.id" @click="inspect(row.id)">{{ row.method }} <code>{{ row.path }}</code><span v-if="row.deviceId" class="pg-muted">Device: {{ row.deviceName || row.deviceId.slice(0,16) }}</span></button></td>
             <td><strong class="pg-status" :class="{failed:row.status>=400 || row.state==='disconnected'}">{{ row.status ?? row.state }}</strong><br><span class="pg-muted">{{ row.latencyMs === null ? '—' : row.latencyMs + ' ms' }}</span></td>
           </tr></tbody>
         </table></div>
@@ -35,6 +36,7 @@
         <template v-else>
           <dl><dt>Request ID</dt><dd><code>{{ detail.id }}</code></dd>
             <dt>Rule</dt><dd>{{ detail.endpoint || 'Unmatched' }} {{ detail.rule ? '(#'+detail.rule+')' : '' }} {{ detail.step ? ' · step '+detail.step : '' }}</dd>
+            <dt>Authenticated device</dt><dd>{{ detail.device ? (detail.device.name || 'Unnamed device') + ' · ' + detail.device.id : 'None' }}</dd>
             <dt>Outcome</dt><dd>{{ detail.state }} {{ detail.manual ? ' · '+detail.manual : '' }} {{ detail.fault ? ' · '+detail.fault : '' }}</dd></dl>
           <div class="pg-grid"><label>Direction<select v-model="direction"><option value="request">Request</option><option value="response">Response</option></select></label><label>View<select v-model="view"><option>Raw</option><option>JSON</option><option>Hexadecimal</option></select></label></div>
           <h3>Headers</h3><pre>{{ pretty(detail[direction+'Headers'] || {}) }}</pre>
@@ -54,7 +56,7 @@ function toHex(value) { return Array.from(new TextEncoder().encode(value), byte 
 function fromHex(value) { return new TextDecoder().decode(Uint8Array.from(value.match(/../g) || [], byte => parseInt(byte,16))) }
 export default {
     mixins:[pg],
-    data:() => ({ methods, rows:[], endpoints:[], detail:null, selected:[], filters:{}, applied:{}, before:'', direction:'request', view:'JSON', live:true, following:true }),
+    data:() => ({ methods, rows:[], endpoints:[], devices:[], detail:null, selected:[], filters:{}, applied:{}, before:'', direction:'request', view:'JSON', live:true, following:true }),
     computed:{
         content() {
             const body = this.detail?.[this.direction+'Body']
@@ -76,7 +78,7 @@ export default {
             if (params.has('to')) params.set('to',params.get('to')+'T23:59:59.999Z')
             if (this.before) params.set('before',this.before)
             this.rows = await request('/history?'+params)
-            if (!this.endpoints.length) this.endpoints = await request('/endpoints')
+            if (!this.endpoints.length) [this.endpoints,this.devices] = await Promise.all([request('/endpoints'),request('/devices')])
             if (this.detail?.state === 'pending' && this.rows.some(row => row.id===this.detail.id && row.state!=='pending')) this.detail = await request('/history/'+this.detail.id)
         },
         async apply() { this.applied = {...this.filters}; this.before = ''; await this.act(() => this.load(true)) },

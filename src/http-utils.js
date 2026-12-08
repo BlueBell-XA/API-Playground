@@ -134,9 +134,9 @@ function redactor(extra, secrets) {
     return { value, preview, binary, overlap };
 }
 
-function deploymentRedactor(settings, config) {
+function deploymentRedactor(settings, config, extra = []) {
     const basic = Buffer.from(config.adminUser + ':' + config.adminPassword).toString('base64');
-    return redactor(settings.redacted, [config.apiKey, config.adminPassword, config.credentialSecret, basic, config.dashboardToken]);
+    return redactor(settings.redacted, [config.apiKey, config.adminPassword, config.credentialSecret, basic, config.dashboardToken, ...extra]);
 }
 
 const responseHeaderBytes = 12 * 1024;

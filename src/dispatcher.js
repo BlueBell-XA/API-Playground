@@ -5,6 +5,7 @@ const { pipeline } = require('node:stream/promises');
 const { setTimeout: wait } = require('node:timers/promises');
 const { contentTypes, methods } = require('./model');
 const { chunk, range, readSlice, withFile } = require('./files');
+const { createDeviceAuth, reservedAuthPath, tokenShaped } = require('./devices');
 const { HttpError, body, deploymentRedactor, equal, headerBytes, lookup, parseJSON, parseTarget, render, responseHeaderBytes, sendJSON } = require('./http-utils');
 
 function routeParams(pattern, path) {
@@ -34,10 +35,19 @@ function matchesBody(rule, bytes, json) {
         (rule.rawBase64 === undefined || bytes.equals(Buffer.from(rule.rawBase64, 'base64')));
 }
 
-function rejectEarly(res, status, error) {
+function rejectEarly(res, status, error, retryAfter = 1) {
     res.setHeader('connection', 'close');
-    if (status === 429) res.setHeader('retry-after', '1');
+    if (status === 429) res.setHeader('retry-after', String(retryAfter));
     sendJSON(res, status, { error });
+}
+
+// Endpoint authentication modes. "required" is the static deployment API key, kept under its 1.0 name.
+function permitted(mode, credentials) {
+    if (mode === 'none') return true;
+    if (mode === 'required') return credentials.key;
+    if (mode === 'device') return Boolean(credentials.device);
+    if (mode === 'key-or-device') return credentials.key || Boolean(credentials.device);
+    return false;
 }
 
 function includesFault(fault, count) {
@@ -52,7 +62,9 @@ function createDispatcher(store, config) {
     const defaultResponse = { mode: 'empty', headers: {}, delayMs: 0 };
     const normal = { count: 0, active: 0, limit: config.rateLimit };
     const anonymous = { count: 0, active: 0, limit: config.anonymousRateLimit };
+    const authentication = { count: 0, active: 0, limit: config.authRateLimit };
     const anonymousConcurrent = Math.max(1, Math.min(8, Math.floor(config.concurrent / 4)));
+    const auth = createDeviceAuth(store, config);
     let anonymousPending = 0;
     let windowStarted = performance.now();
     let lastPrune = 0;
@@ -65,15 +77,46 @@ function createDispatcher(store, config) {
         }
     }
 
-    const protectedRule = rule => rule?.auth === 'required' || (config.apiAuth && rule?.auth !== 'none');
+    const authMode = rule => (!rule || rule.auth === 'inherit' ? config.defaultAuth : rule.auth);
+    const unmatchedAllowed = credentials => credentials.key || Boolean(credentials.device) || config.defaultAuth === 'none';
 
-    function anonymousMayMatch(req, target) {
+    // Decide from headers alone whether the credentials could reach any candidate, before reading a body.
+    function mayMatch(req, target, credentials) {
         for (const { rule } of candidates(req, target)) {
-            if (!protectedRule(rule)) return true;
+            if (permitted(authMode(rule), credentials)) return true;
             const match = rule.match;
             if (match.raw === undefined && match.rawBase64 === undefined && !Object.keys(match.json).length) return false;
         }
-        return !config.apiAuth;
+        return unmatchedAllowed(credentials);
+    }
+
+    function resetWindow(now) {
+        if (now - windowStarted < 60000) return;
+        windowStarted = now;
+        normal.count = anonymous.count = authentication.count = 0;
+        auth.resetWindow();
+    }
+    const windowRemaining = () => Math.max(1, Math.ceil((windowStarted + 60000 - performance.now()) / 1000));
+
+    async function authenticate(req, res, target) {
+        const lane = authentication;
+        if (stopping) return rejectEarly(res, 503, 'API is stopping');
+        if (lane.count >= lane.limit || active.size >= config.concurrent || lane.active >= anonymousConcurrent) {
+            res.setHeader('connection', 'close');
+            const retry = lane.count >= lane.limit ? windowRemaining() : 1;
+            res.setHeader('retry-after', String(retry));
+            return sendJSON(res, 429, { status: 'rate_limited', retry_after_seconds: retry });
+        }
+        lane.count++;
+        const controller = new AbortController();
+        active.add(controller);
+        lane.active++;
+        try {
+            await auth.handle(req, res, target, windowRemaining);
+        } finally {
+            active.delete(controller);
+            lane.active--;
+        }
     }
 
     function record(entry, settings, completed = false) {
@@ -135,30 +178,37 @@ function createDispatcher(store, config) {
             res.writeHead(404, { 'cache-control': 'no-store' }).end();
             return;
         }
+        const started = performance.now();
+        resetWindow(started);
+        const target = parseTarget(req.url);
+        // The reserved device authentication namespace never reaches configurable endpoint rules.
+        if (target && reservedAuthPath(target.path)) return authenticate(req, res, target);
         const bearer = /^Bearer ([^\s]+)$/i.exec(req.headers.authorization || '')?.[1];
         const supplied = req.headers['x-api-key'] || bearer || '';
-        const authenticated = Boolean(config.apiKey && supplied && equal(supplied, config.apiKey));
-        const isAnonymous = Boolean(config.apiKey && !authenticated);
-        const lane = isAnonymous ? anonymous : normal;
-        const started = performance.now();
-        if (started - windowStarted >= 60000) {
-            windowStarted = started;
-            normal.count = anonymous.count = 0;
+        let device = null;
+        if (bearer && tokenShaped(bearer) && !(config.apiKey && equal(bearer, config.apiKey))) {
+            try { device = auth.resolveToken(bearer); } catch { console.error('Device token lookup failed'); }
         }
+        const credentials = { key: Boolean(config.apiKey && supplied && equal(supplied, config.apiKey)), device };
+        const authenticated = credentials.key || Boolean(device);
+        const isAnonymous = !authenticated && Boolean(config.apiKey || config.defaultAuth !== 'none' || bearer);
+        const lane = isAnonymous ? anonymous : normal;
         if (stopping) return rejectEarly(res, 503, 'API is stopping');
         if (lane.count >= lane.limit || active.size >= config.concurrent ||
-            (isAnonymous && lane.active >= anonymousConcurrent)) return rejectEarly(res, 429, 'Request allowance exceeded');
+            (isAnonymous && lane.active >= anonymousConcurrent)) {
+            return rejectEarly(res, 429, 'Request allowance exceeded', lane.count >= lane.limit ? windowRemaining() : 1);
+        }
         lane.count++;
-        const target = parseTarget(req.url);
         if (!target) return rejectEarly(res, 400, 'Invalid API path');
         if (!methods.includes(req.method)) {
             res.setHeader('allow', methods.join(', '));
             return rejectEarly(res, 405, 'Unsupported method');
         }
-        if (!authenticated && !anonymousMayMatch(req, target)) return rejectEarly(res, 401, 'Invalid API credentials');
+        if (!mayMatch(req, target, credentials)) return rejectEarly(res, 401, 'Invalid API credentials');
         if (Number(req.headers['content-length']) > config.requestBytes) return rejectEarly(res, 413, 'Request body exceeds the limit');
         const settings = store.config();
-        const scrub = deploymentRedactor(settings, config);
+        // Mask the presented bearer token in every logged representation of this exchange.
+        const scrub = deploymentRedactor(settings, config, bearer && tokenShaped(bearer) ? [bearer] : []);
         const queryPairs = [...(target?.query ?? [])].flatMap(([name, value]) => Object.entries(scrub.value({ [name]: value })));
         const entry = {
             id: randomUUID(), time: new Date().toISOString(), method: req.method,
@@ -168,6 +218,7 @@ function createDispatcher(store, config) {
             requestHeaders: scrub.value(req.headers), requestType: scrub.value(req.headers['content-type'] || ''),
             requestBytes: 0, responseBytes: 0, state: 'receiving'
         };
+        if (device) entry.device = { id: device.id, name: device.name };
         const controller = new AbortController();
         const { signal } = controller;
         active.add(controller);
@@ -222,7 +273,9 @@ function createDispatcher(store, config) {
                 selected = candidate;
                 break;
             }
-            if (!authenticated && protectedRule(selected?.rule)) throw new HttpError(401, 'Invalid API credentials');
+            if (selected ? !permitted(authMode(selected.rule), credentials) : !unmatchedAllowed(credentials)) {
+                throw new HttpError(401, 'Invalid API credentials');
+            }
             if (!selected) throw new HttpError(404, 'No matching endpoint');
             const { rule, params } = selected;
             entry.endpointId = rule.id;
@@ -261,6 +314,7 @@ function createDispatcher(store, config) {
                 request: safeRequest, params: safeRequest.params, query: safeRequest.query,
                 headers: safeRequest.headers, body: safeRequest.body, now: new Date().toISOString(),
                 id: entry.id, counter: hits, vars: scrub.value(settings.variables),
+                device: device ? scrub.value({ id: device.id, name: device.name }) : null,
                 file: file && scrub.value({ ...file, chunkSize: reply.chunkSize, chunkCount: Math.ceil(file.size / reply.chunkSize) })
             };
             const headers = Object.create(null);
@@ -366,12 +420,17 @@ function createDispatcher(store, config) {
             delete entry.resolveDelivery;
             entry.latencyMs = Math.round(performance.now() - started);
             record(entry, settings, true);
+            if (device) {
+                try { store.touchDevice(device.id); } catch { console.error('Could not update device activity'); }
+            }
             resolveDelivery?.(entry.manual);
         }
     }
 
     return {
         dispatch,
+        observedDevices: () => auth.observed(),
+        forgetObserved: fingerprint => auth.forget(fingerprint),
         pending: () => [...pending.values()].map(({ entry, expiresAt }) => ({ ...entry, expiresAt })),
         deliver(id, reply) {
             const item = pending.get(id);

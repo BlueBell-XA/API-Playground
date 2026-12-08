@@ -2,7 +2,7 @@
 
 const { mkdir } = require('node:fs/promises');
 const { test, expect } = require('@playwright/test');
-const { randomUUID } = require('node:crypto');
+const { createHash, generateKeyPairSync, randomUUID, sign } = require('node:crypto');
 
 const api = process.env.PLAYGROUND_API_URL || 'http://127.0.0.1:18783';
 const key = process.env.BROWSER_API_KEY;
@@ -91,7 +91,7 @@ test('manages rules, captures traffic, distributes binary and responds manually 
 
     if (process.env.SCREENSHOT_DIR) {
         await mkdir(process.env.SCREENSHOT_DIR, { recursive: true });
-        for (const section of ['overview', 'endpoints', 'history', 'files', 'pending', 'settings']) {
+        for (const section of ['overview', 'endpoints', 'history', 'files', 'pending', 'devices', 'settings']) {
             await page.goto('/dashboard/' + section);
             await expect(page.locator('main.pg h1')).toBeVisible();
             if (section === 'endpoints') await page.getByRole('button', { name: new RegExp(path) }).click();
@@ -102,10 +102,103 @@ test('manages rules, captures traffic, distributes binary and responds manually 
         }
     }
     await page.setViewportSize({ width: 390, height: 844 });
-    for (const section of ['overview', 'endpoints', 'history', 'files', 'pending', 'settings']) {
+    for (const section of ['overview', 'endpoints', 'history', 'files', 'pending', 'devices', 'settings']) {
         await page.goto('/dashboard/' + section);
         await expect(page.locator('main.pg h1')).toBeVisible();
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    }
+    expect(errors).toEqual([]);
+});
+
+// A synthetic device generated for this run, following docs/device-authentication.md.
+function syntheticDevice() {
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const der = publicKey.export({ format: 'der', type: 'spki' });
+    const id = createHash('sha256').update(der).digest('hex');
+    const post = (request, path, data) => request.post(api + '/api/auth/' + path, { data, headers: { 'content-type': 'application/json' } });
+    return {
+        id,
+        poll: request => post(request, 'challenge', { protocol_version: 1, device_id: id, public_key: der.toString('base64url'), model: 'Synthetic bench unit' }),
+        async login(request) {
+            const challenge = await (await this.poll(request)).json();
+            const message = Buffer.from(['API-PLAYGROUND-AUTH-V1', id, challenge.challenge_id, challenge.nonce].join('\n'), 'utf8');
+            const signature = sign('sha256', message, { key: privateKey, dsaEncoding: 'der' }).toString('base64url');
+            const reply = await post(request, 'verify', { protocol_version: 1, device_id: id, challenge_id: challenge.challenge_id, signature });
+            expect(reply.status()).toBe(200);
+            return (await reply.json()).access_token;
+        }
+    };
+}
+
+test('provisions, approves, revokes and filters a polling device through the Devices page', async ({ page, request }) => {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('dialog', dialog => dialog.accept());
+    const device = syntheticDevice();
+    const name = 'Synthetic bench ' + randomUUID().slice(0, 6);
+    expect((await device.poll(request)).status()).toBe(202);
+
+    await page.goto('/dashboard/devices');
+    await expect(page.getByRole('heading', { name: 'Devices', exact: true })).toBeVisible();
+    await expect(page.getByText(device.id.slice(0, 16) + '…')).toBeVisible();
+    await page.getByLabel('Provisioning QR text or fingerprint').fill('APG2:' + device.id);
+    await expect(page.getByRole('button', { name: 'Register device' })).toBeDisabled();
+    await page.getByLabel('Provisioning QR text or fingerprint').fill('APG1:' + device.id);
+    await page.getByLabel('Friendly name', { exact: true }).first().fill(name);
+    await page.getByLabel('Approve now').uncheck();
+    await page.getByRole('button', { name: 'Register device' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Device registered' })).toBeVisible();
+    await expect(page.getByText('Awaiting approval').first()).toBeVisible();
+    expect((await device.poll(request)).status()).toBe(202);
+
+    await page.getByRole('button', { name: 'Approve device' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Device approved' })).toBeVisible();
+    await expect(page.getByText('Approved, never authenticated').first()).toBeVisible();
+    const token = await device.login(request);
+    await expect(page.getByText('Authenticated recently').first()).toBeVisible();
+    await expect(page.getByText('Synthetic bench unit')).toBeVisible();
+    expect(await page.locator('main.pg').innerText()).not.toContain(token);
+
+    const path = '/api/device-' + randomUUID().slice(0, 8);
+    await page.goto('/dashboard/endpoints');
+    await page.getByRole('button', { name: 'New endpoint' }).click();
+    await page.getByLabel('Display name', { exact: true }).fill('Synthetic device rule');
+    await page.getByLabel('Path', { exact: true }).fill(path);
+    await page.getByLabel('API authentication').selectOption('device');
+    await page.getByLabel('Response body', { exact: true }).fill('{"device":{{json:device.name}}}');
+    await page.getByRole('button', { name: 'Save endpoint' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Endpoint saved' })).toBeVisible();
+    const call = value => request.get(api + path, { headers: { authorization: 'Bearer ' + value } });
+    expect(await (await call(token)).json()).toEqual({ device: name });
+    expect((await request.get(api + path, { headers: { 'x-api-key': key } })).status()).toBe(401);
+    await page.getByLabel('API authentication').selectOption('key-or-device');
+    await page.getByRole('button', { name: 'Save endpoint' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Endpoint saved' })).toBeVisible();
+    expect((await request.get(api + path, { headers: { 'x-api-key': key } })).status()).toBe(200);
+
+    await page.goto('/dashboard/history');
+    await page.getByLabel('Authenticated device').selectOption({ label: name });
+    await page.getByRole('button', { name: 'Apply filters' }).click();
+    await expect(page.getByRole('button', { name: new RegExp('GET ' + path) })).toHaveCount(1);
+    await page.getByRole('button', { name: new RegExp('GET ' + path) }).click();
+    await expect(page.getByText(name + ' · ' + device.id)).toBeVisible();
+
+    await page.goto('/dashboard/devices');
+    await page.getByRole('button', { name: new RegExp(name) }).click();
+    await expect(page.getByRole('heading', { name: 'Recent requests from this device' })).toBeVisible();
+    await expect(page.locator('main.pg code').filter({ hasText: path })).toBeVisible();
+    await page.getByRole('button', { name: 'Revoke device' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Device revoked' })).toBeVisible();
+    await expect(page.getByText('Revoked', { exact: true }).first()).toBeVisible();
+    expect((await call(token)).status()).toBe(401);
+    expect((await device.poll(request)).status()).toBe(403);
+    await page.getByRole('button', { name: 'Re-enable device' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Device re-enabled' })).toBeVisible();
+    expect((await call(await device.login(request))).status()).toBe(200);
+    if (process.env.SCREENSHOT_DIR) {
+        await expect(page.getByText('· 2 total')).toBeVisible();
+        await page.locator('main.pg h1').scrollIntoViewIfNeeded();
+        await page.screenshot({ path: process.env.SCREENSHOT_DIR + '/devices.png', animations: 'disabled' });
     }
     expect(errors).toEqual([]);
 });

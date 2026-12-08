@@ -17,6 +17,10 @@ function integer(value, name, min, max) {
     return value;
 }
 
+// Deployment-wide default for endpoints whose authentication is "inherit".
+// Values map to the stored per-endpoint modes, where "required" is the static API key.
+const defaultAuthModes = { 'api-key': 'required', device: 'device', 'api-key-or-device': 'key-or-device', none: 'none' };
+
 const apiHttpOptions = { requestTimeout: 30000, headersTimeout: 10000, connectionsCheckingInterval: 1000, keepAliveTimeout: 5000, maxHeaderSize: 16384 };
 
 function loadConfig(env = process.env) {
@@ -30,14 +34,26 @@ function loadConfig(env = process.env) {
         }
         return value;
     }
-    const auth = env.API_AUTH_ENABLED ?? 'true';
+    const auth = env.API_AUTH_ENABLED || 'true';
     if (!['true', 'false'].includes(auth)) throw new Error('API_AUTH_ENABLED must be true or false');
+    const requestedDefault = env.API_AUTH_DEFAULT || (auth === 'true' ? 'api-key' : 'none');
+    if (!Object.hasOwn(defaultAuthModes, requestedDefault)) {
+        throw new Error('API_AUTH_DEFAULT must be one of ' + Object.keys(defaultAuthModes).join(', '));
+    }
+    const defaultAuth = defaultAuthModes[requestedDefault];
+    if ((auth === 'false') !== (defaultAuth === 'none')) {
+        throw new Error('API_AUTH_DEFAULT=none requires API_AUTH_ENABLED=false, and other defaults require API_AUTH_ENABLED=true');
+    }
     const config = {
         adminUser: secret('ADMIN_USERNAME', 1, /^[a-zA-Z0-9_.@-]+$/),
         adminPassword: secret('ADMIN_PASSWORD', 12),
         credentialSecret: secret('NODE_RED_CREDENTIAL_SECRET', 32),
-        apiKey: auth === 'true' || env.API_KEY ? secret('API_KEY', 16) : '',
-        apiAuth: auth === 'true',
+        apiKey: ['required', 'key-or-device'].includes(defaultAuth) || env.API_KEY ? secret('API_KEY', 16) : '',
+        apiAuth: defaultAuth !== 'none',
+        defaultAuth,
+        tokenSeconds: number('DEVICE_TOKEN_TTL_SECONDS', 86400, 300, 30 * 86400),
+        deviceTokens: number('MAX_DEVICE_TOKENS', 4, 1, 32),
+        authRateLimit: number('MAX_AUTH_REQUESTS_PER_MINUTE', 600, 1, 60000),
         adminPort: number('APP_ADMIN_PORT', 1880, 1, 65535),
         apiPort: number('APP_API_PORT', 8080, 1, 65535),
         requestBytes: number('MAX_REQUEST_BYTES', 1024 ** 2, 1, 16 * 1024 ** 2),
@@ -57,4 +73,4 @@ function loadConfig(env = process.env) {
     return config;
 }
 
-module.exports = { apiHttpOptions, integer, loadConfig, settingsSpec };
+module.exports = { apiHttpOptions, defaultAuthModes, integer, loadConfig, settingsSpec };

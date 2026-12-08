@@ -1,0 +1,145 @@
+<template>
+  <main class="pg">
+    <header class="pg-head"><div><h1>Devices</h1><p>Register provisioned devices by fingerprint and control their access tokens.</p></div><button @click="poll">Refresh</button></header>
+    <p v-if="error" class="pg-message pg-error" role="alert">{{ error }}</p><p v-if="notice" class="pg-message" role="status">{{ notice }}</p>
+    <form class="pg-card" @submit.prevent="register">
+      <h2>Register device</h2>
+      <p class="pg-muted">Scan the QR code shown by the physical device, then paste its <code>APG1:</code> text or the 64-character fingerprint. Registration can happen before the device first connects.</p>
+      <div class="pg-grid">
+        <label>Provisioning QR text or fingerprint<input v-model="form.provisioning" required maxlength="256" spellcheck="false" autocomplete="off" placeholder="APG1:…"></label>
+        <label>Friendly name<input v-model="form.name" maxlength="80" placeholder="Optional"></label>
+      </div>
+      <p v-if="form.provisioning && !parsed" class="pg-muted">Expected <code>APG1:</code> followed by 64 lowercase hexadecimal characters.</p>
+      <label class="check"><input v-model="form.approve" type="checkbox"> Approve now</label>
+      <div class="pg-actions end"><button class="primary" :disabled="busy || !parsed">Register device</button></div>
+    </form>
+    <div class="pg-split">
+      <section class="pg-card">
+        <h2>Registered devices</h2>
+        <label>Search devices<input v-model="search" type="search"></label>
+        <p v-if="!filtered.length" class="pg-muted">No registered devices.</p>
+        <button v-for="item in filtered" :key="item.id" class="pg-row" :aria-pressed="detail?.id === item.id" @click="inspect(item.id)">
+          <span><strong>{{ item.name || 'Unnamed device' }}</strong> · <span class="pg-badge" :class="'pg-state-'+item.state">{{ states[item.state] }}</span></span>
+          <code class="pg-muted">{{ item.id.slice(0,16) }}…</code>
+        </button>
+        <template v-if="observed.length">
+          <h3>Unregistered devices polling recently</h3>
+          <p class="pg-muted">Fingerprints advertised by unverified clients over the last 10 minutes. Listing grants no trust. Register a device only from the QR code on the physical device.</p>
+          <div v-for="item in observed" :key="item.fingerprint" class="pg-observed"><code>{{ item.fingerprint.slice(0,16) }}…</code> <span class="pg-muted">{{ item.requests }} requests · last {{ utc(item.lastSeen) }}</span></div>
+        </template>
+      </section>
+      <div>
+        <section v-if="detail" class="pg-card">
+          <h2>Device details</h2>
+          <form @submit.prevent="rename"><label>Friendly name<input v-model="name" maxlength="80"></label><div class="pg-actions"><button :disabled="busy">Save name</button></div></form>
+          <dl>
+            <dt>Fingerprint</dt><dd><code>{{ detail.id }}</code></dd>
+            <dt>Status</dt><dd><span class="pg-badge" :class="'pg-state-'+detail.state">{{ states[detail.state] }}</span> <span class="pg-muted">{{ notes[detail.state] }}</span></dd>
+            <dt>Public key</dt><dd>{{ detail.publicKeyVerified ? 'Received and matched to the fingerprint' : 'Not yet received. The device has not contacted this installation.' }}</dd>
+            <dt>Registered (UTC)</dt><dd>{{ utc(detail.createdAt) }}</dd>
+            <dt>Approved (UTC)</dt><dd>{{ utc(detail.approvedAt) }}</dd>
+            <dt v-if="detail.revokedAt">Revoked (UTC)</dt><dd v-if="detail.revokedAt">{{ utc(detail.revokedAt) }}</dd>
+            <dt>Last authentication request (UTC)</dt><dd>{{ utc(detail.lastContactAt) }} <span v-if="detail.polling" class="pg-muted">· contacting now</span></dd>
+            <dt>Last successful authentication (UTC)</dt><dd>{{ utc(detail.lastAuthAt) }} <span class="pg-muted">· {{ detail.authCount }} total</span></dd>
+            <dt>Last authenticated API request (UTC)</dt><dd>{{ utc(detail.lastSeenAt) }}</dd>
+            <dt>Active access tokens</dt><dd>{{ detail.activeTokens }} <span v-if="detail.tokenExpiresAt" class="pg-muted">· latest expires {{ utc(detail.tokenExpiresAt) }}</span></dd>
+          </dl>
+          <div v-if="detail.tokens.length" class="pg-scroll"><table>
+            <thead><tr><th scope="col">Token</th><th scope="col">Issued (UTC)</th><th scope="col">Expires (UTC)</th><th scope="col">Action</th></tr></thead>
+            <tbody><tr v-for="token in detail.tokens" :key="token.id"><td>#{{ token.id }}</td><td class="pg-time">{{ utc(token.issuedAt) }}</td><td class="pg-time">{{ utc(token.expiresAt) }}</td><td><button :disabled="busy" @click="revokeToken(token.id)">Revoke</button></td></tr></tbody>
+          </table></div>
+          <h3>Self-reported metadata</h3>
+          <p class="pg-muted">Supplied by the device during authentication. Informational only, never proof of identity.</p>
+          <p v-if="!Object.keys(detail.metadata).length" class="pg-muted">None reported.</p>
+          <dl v-else><template v-for="(value,key) in detail.metadata" :key="key"><dt>{{ labels[key] || key }}</dt><dd>{{ value }}</dd></template></dl>
+          <div class="pg-actions">
+            <button v-if="detail.status !== 'approved'" class="primary" :disabled="busy" @click="approve">{{ detail.status === 'revoked' ? 'Re-enable device' : 'Approve device' }}</button>
+            <button v-if="detail.status === 'approved'" :disabled="busy" @click="revoke">Revoke device</button>
+            <button :disabled="busy || !detail.activeTokens" @click="revokeTokens">Revoke all tokens</button>
+            <button class="danger" :disabled="busy" @click="remove">Delete device</button>
+          </div>
+        </section>
+        <div v-else class="pg-card pg-muted">Select a device to inspect it.</div>
+        <section v-if="detail" class="pg-card">
+          <h2>Recent requests from this device</h2>
+          <p class="pg-muted">Requests authenticated with this device's access tokens. Open Request History and filter by device for more.</p>
+          <p v-if="!requests.length" class="pg-muted">No authenticated API requests recorded.</p>
+          <div v-else class="pg-scroll"><table>
+            <thead><tr><th scope="col">Time (UTC)</th><th scope="col">Request</th><th scope="col">Status</th></tr></thead>
+            <tbody><tr v-for="row in requests" :key="row.id"><td class="pg-time">{{ utc(row.time) }}</td><td class="pg-cell-path">{{ row.method }} <code>{{ row.path }}</code></td><td><strong class="pg-status" :class="{failed:row.status>=400}">{{ row.status ?? row.state }}</strong></td></tr></tbody>
+          </table></div>
+        </section>
+      </div>
+    </div>
+  </main>
+</template>
+<script>
+export default {
+    mixins:[pg],
+    data:() => ({
+        live:true, devices:[], observed:[], detail:null, requests:[], name:'', search:'',
+        form:{ provisioning:'', name:'', approve:true },
+        states:{ pending:'Awaiting approval', revoked:'Revoked', 'never-authenticated':'Approved, never authenticated',
+            active:'Authenticated recently', idle:'Valid token, inactive', 'no-token':'No valid access token' },
+        notes:{ pending:'The device receives a pending response until approved.', revoked:'Challenges and tokens are refused.',
+            'never-authenticated':'The device will receive a challenge on its next poll.',
+            active:'Authenticated or used the API within the last five minutes.',
+            idle:'Holds an unexpired token but has not authenticated or used the API in five minutes.',
+            'no-token':'All tokens have expired or were revoked. The device authenticates again without approval.' },
+        labels:{ hardware_id:'Hardware identifier', mac_address:'MAC address', imei:'IMEI', serial_number:'Serial number',
+            manufacturer:'Manufacturer', model:'Model', firmware_version:'Firmware version' }
+    }),
+    computed:{
+        parsed() {
+            const value = this.form.provisioning.trim()
+            return /^APG1:[0-9a-f]{64}$/.test(value) || /^[0-9a-f]{64}$/.test(value)
+        },
+        filtered() {
+            const term = this.search.toLowerCase()
+            return this.devices.filter(item => [item.name,item.id,this.states[item.state]].join(' ').toLowerCase().includes(term))
+        }
+    },
+    methods:{
+        async load() {
+            [this.devices,this.observed] = await Promise.all([request('/devices'),request('/devices/observed')])
+            if (this.detail) await this.refresh(this.detail.id, false)
+        },
+        async refresh(id, rename = true) {
+            if (!this.devices.some(item => item.id === id)) { this.detail = null; return }
+            const [detail,requests] = await Promise.all([request('/devices/'+id),request('/history?deviceId='+id)])
+            this.detail = detail
+            this.requests = requests.slice(0,20)
+            if (rename) this.name = detail.name
+        },
+        async inspect(id) { await this.act(() => this.refresh(id)) },
+        async register() {
+            await this.act(async () => {
+                const device = await request('/devices','POST',{ provisioning:this.form.provisioning.trim(), name:this.form.name, approve:this.form.approve })
+                this.form = { provisioning:'', name:'', approve:true }
+                this.devices = await request('/devices')
+                await this.refresh(device.id)
+            }, 'Device registered')
+        },
+        async change(path, method, message, body) {
+            await this.act(async () => {
+                await request('/devices/'+this.detail.id+path, method, body)
+                this.devices = await request('/devices')
+                await this.refresh(this.detail.id)
+            }, message)
+        },
+        rename() { return this.change('', 'PATCH', 'Name saved', { name:this.name }) },
+        approve() { return this.change('/approve', 'POST', this.detail.status === 'revoked' ? 'Device re-enabled' : 'Device approved') },
+        revoke() {
+            if (window.confirm('Revoke this device and invalidate its access tokens?')) return this.change('/revoke', 'POST', 'Device revoked')
+        },
+        revokeTokens() {
+            if (window.confirm('Revoke all access tokens for this device? It can authenticate again while approved.')) return this.change('/tokens', 'DELETE', 'Tokens revoked')
+        },
+        revokeToken(id) { return this.change('/tokens/'+id, 'DELETE', 'Token revoked') },
+        async remove() {
+            if (!window.confirm('Delete this device registration? It will need to be registered again.')) return
+            await this.act(async () => { await request('/devices/'+this.detail.id,'DELETE'); this.detail = null; this.devices = await request('/devices') }, 'Device deleted')
+        }
+    }
+}
+</script>

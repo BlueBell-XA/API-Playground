@@ -22,6 +22,7 @@ async function main() {
     const store = openStore(config);
     store.recoverPending();
     store.prune(store.config());
+    store.pruneAuth();
     const dispatcher = createDispatcher(store, config);
     const userDir = join(config.dataDir, 'node-red');
     mkdirSync(userDir, { recursive: true });
@@ -122,6 +123,7 @@ async function main() {
     console.log('API Playground ready');
     const prune = setInterval(() => {
         try { store.prune(store.config()); } catch { console.error('History retention failed'); }
+        try { store.pruneAuth(); } catch { console.error('Device credential cleanup failed'); }
     }, 60000);
     let stopping = false;
     async function stop() {

@@ -143,7 +143,7 @@ jobs:
         run: |
           export DOCKER_CONFIG="$(mktemp -d)"
           docker pull "$IMAGE@$DIGEST"
-          previous="$IMAGE@sha256:c18d6afd191430792da85e9005fb53eb628fa340e359678674166ff4cda7813e"
+          previous="$IMAGE@sha256:3ac0ec52bfb4fbba10e8ad239df44e0836fbd1b0cd93e3cf5be28727a658eab0"
           docker pull "$previous"
           node scripts/container-test.mjs "$IMAGE@$DIGEST" "$previous"
 

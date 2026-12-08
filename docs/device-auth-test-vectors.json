@@ -1,0 +1,19 @@
+{
+  "description": "Synthetic API Playground device authentication protocol version 1 test vector. Never use this key on a device.",
+  "derivation": "private scalar = SHA-256(UTF-8 \"API Playground synthetic test vector 1\") mod n",
+  "private_scalar_hex": "34ad8d0b0df0f4e5545720a371edc550fc4ee520e06ee64c64a866696a04c998",
+  "public_key_spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d0301070342000483d2b952ef3df2795c5c09e4fecab7d9338f1e63c1e25db32065dd152ba1ef09b588d4c8e1587a5278e739beb0119fb8ba0c88c4f64e88e76e8df6b7b4bc0bc1",
+  "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEg9K5Uu898nlcXAnk_sq32TOPHmPB4l2zIGXdFSuh7wm1iNTI4Vh6UnjnOb6wEZ-4ugyIxPZOiOdujfa3tLwLwQ",
+  "public_point_uncompressed_hex": "0483d2b952ef3df2795c5c09e4fecab7d9338f1e63c1e25db32065dd152ba1ef09b588d4c8e1587a5278e739beb0119fb8ba0c88c4f64e88e76e8df6b7b4bc0bc1",
+  "device_id": "f6298c0868d46a37cf8d6d55e160b4885a68882613c58ea103b3553f2cf5d99e",
+  "provisioning_qr": "APG1:f6298c0868d46a37cf8d6d55e160b4885a68882613c58ea103b3553f2cf5d99e",
+  "challenge_id": "AQIDBAUGBwgJCgsMDQ4PEA",
+  "nonce": "__79_Pv6-fj39vX08_Lx8O_u7ezr6uno5-bl5OPi4eA",
+  "nonce_bytes_hex": "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0",
+  "signed_message_utf8": "API-PLAYGROUND-AUTH-V1\nf6298c0868d46a37cf8d6d55e160b4885a68882613c58ea103b3553f2cf5d99e\nAQIDBAUGBwgJCgsMDQ4PEA\n__79_Pv6-fj39vX08_Lx8O_u7ezr6uno5-bl5OPi4eA",
+  "signed_message_hex": "4150492d504c415947524f554e442d415554482d56310a663632393863303836386434366133376366386436643535653136306234383835613638383832363133633538656131303362333535336632636635643939650a41514944424155474277674a4367734d4451345045410a5f5f37395f5076362d666a3339765830385f4c78384f5f7537657a7236756e6f352d626c354f5069346541",
+  "signed_message_sha256_hex": "2c779926e635a8105a6d47302a090a79656116052a4d62a6d4aef35a93ddbccd",
+  "signature_der_hex": "3045022100d22c87bad63061bc41f7658317bbec9970e52e0e051ef841df5de6cc21e8c27402203dcc31a6e82f0d620e1dcce7c88d7c6a93c8b9ffd15d3e568401188c433206dc",
+  "signature": "MEUCIQDSLIe61jBhvEH3ZYMXu-yZcOUuDgUe-EHfXebMIejCdAIgPcwxpugvDWIOHcznyI18apPIuf_RXT5WhAEYjEMyBtw",
+  "signature_raw_r_s_hex": "d22c87bad63061bc41f7658317bbec9970e52e0e051ef841df5de6cc21e8c2743dcc31a6e82f0d620e1dcce7c88d7c6a93c8b9ffd15d3e568401188c433206dc"
+}

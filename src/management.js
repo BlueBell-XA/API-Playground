@@ -4,9 +4,37 @@ const { unlink } = require('node:fs/promises');
 const { integer } = require('./config');
 const { HttpError, body, deploymentRedactor, parseJSON, parseTarget, sendJSON } = require('./http-utils');
 const { download, metadata, upload } = require('./files');
-const { check, choice, distribution, endpoint, examples, fileRefs, object, response, settings, uuid } = require('./model');
+const { fingerprintPattern, parseProvisioning } = require('./devices');
+const { check, choice, distribution, endpoint, examples, fileRefs, object, reservedNamespace, response, settings, string, uuid } = require('./model');
 
 const endpointLimit = 500;
+const deviceLimit = 1000;
+const recentSeconds = 300;
+
+// Derived from recorded activity, never from token possession alone.
+function deviceView(device, observedNow) {
+    const now = Date.now();
+    const recent = value => value && now - Date.parse(value) <= recentSeconds * 1000;
+    let state;
+    if (device.status === 'revoked') state = 'revoked';
+    else if (device.status === 'pending') state = 'pending';
+    else if (!device.lastAuthAt) state = 'never-authenticated';
+    else if (recent(device.lastSeenAt) || recent(device.lastAuthAt)) state = 'active';
+    else if (!device.activeTokens) state = 'no-token';
+    else state = 'idle';
+    const { publicKey, ...rest } = device;
+    return {
+        id: device.fingerprint, ...rest, state, publicKeyVerified: Boolean(publicKey),
+        polling: Boolean(device.lastContactAt && now - Date.parse(device.lastContactAt) <= 30000),
+        observed: Boolean(observedNow)
+    };
+}
+
+function deviceName(value) {
+    const name = string(value ?? '', 'Friendly name', 80).trim();
+    check(!/[\x00-\x1f\x7f]/.test(name), 'Friendly name must not contain control characters');
+    return name;
+}
 const jsonLimit = 4 * 1024 ** 2;
 const key = rule => JSON.stringify([rule.method, rule.path, rule.name]);
 const privacyWarning = 'Review before sharing: free-form text and binary data can contain sensitive information.';
@@ -59,7 +87,7 @@ function management(app, store, dispatcher, config, version) {
     const route = (method, path, handler) => app[method]('/manage' + path, async (req, res) => {
         try {
             const result = await handler(req, res);
-            if (!res.headersSent) sendJSON(res, 200, result);
+            if (!res.headersSent) sendJSON(res, res.statusCode || 200, result);
         } catch (error) {
             if (res.headersSent) { res.destroy(); return; }
             const known = error instanceof HttpError;
@@ -166,7 +194,8 @@ function management(app, store, dispatcher, config, version) {
     });
     route('get', '/history', req => {
         const query = {};
-        for (const name of ['search', 'method', 'status', 'endpointId', 'from', 'to', 'before']) {
+        if (req.query.deviceId !== undefined) check(fingerprintPattern.test(req.query.deviceId), 'Invalid history filter deviceId');
+        for (const name of ['search', 'method', 'status', 'endpointId', 'deviceId', 'from', 'to', 'before']) {
             if (req.query[name] !== undefined) {
                 check(typeof req.query[name] === 'string' && req.query[name].length <= 256, 'Invalid history filter ' + name);
                 query[name] = req.query[name];
@@ -231,7 +260,9 @@ function management(app, store, dispatcher, config, version) {
     });
     route('get', '/settings', () => ({
         settings: store.config(), maxima: config.defaults, version,
-        build: process.env.PLAYGROUND_BUILD || 'local', apiAuth: config.apiAuth,
+        build: process.env.PLAYGROUND_BUILD || 'local', apiAuth: config.apiAuth, defaultAuth: config.defaultAuth,
+        apiKeyConfigured: Boolean(config.apiKey), tokenSeconds: config.tokenSeconds, deviceTokens: config.deviceTokens,
+        authRateLimit: config.authRateLimit,
         requestBytes: config.requestBytes, rateLimit: config.rateLimit, concurrent: config.concurrent,
         maxPending: config.pendingLimit, maxDelay: config.delayLimit, maxStoredBytes: config.maxFiles
     }));
@@ -241,6 +272,72 @@ function management(app, store, dispatcher, config, version) {
         store.prune(value);
         return value;
     });
+    // Device registry. The same operations serve the dashboard and a future authenticated commissioning client.
+    const getDevice = req => {
+        const id = req.params.id;
+        const device = fingerprintPattern.test(id) && store.device(id);
+        if (!device) throw new HttpError(404, 'Device not found');
+        return device;
+    };
+    const observedIds = () => new Set(dispatcher.observedDevices().map(item => item.fingerprint));
+    const view = device => deviceView(device, observedIds().has(device.fingerprint));
+    const detail = device => ({ ...view(device), tokens: store.deviceTokens(device.fingerprint) });
+    route('get', '/devices', () => {
+        const seen = observedIds();
+        return store.devices().map(device => deviceView(device, seen.has(device.fingerprint)));
+    });
+    route('get', '/devices/observed', () => dispatcher.observedDevices());
+    route('post', '/devices', async (req, res) => {
+        const input = await json(req);
+        check(Object.keys(input).every(name => ['provisioning', 'name', 'approve'].includes(name)), 'Unexpected device property');
+        const id = parseProvisioning(input.provisioning);
+        check(id, 'Enter APG1 provisioning text or a 64-character lowercase hexadecimal fingerprint');
+        const name = deviceName(input.name);
+        check(input.approve === undefined || typeof input.approve === 'boolean', 'Approve must be a boolean');
+        const existing = store.device(id);
+        if (existing) {
+            res.statusCode = 409;
+            return { error: 'Device is already registered', device: detail(existing) };
+        }
+        if (store.deviceCount() >= deviceLimit) throw new HttpError(409, 'Device capacity reached');
+        store.addDevice(id, name, input.approve !== false);
+        dispatcher.forgetObserved(id);
+        res.statusCode = 201;
+        return detail(store.device(id));
+    });
+    route('get', '/devices/:id', req => detail(getDevice(req)));
+    route('patch', '/devices/:id', async req => {
+        const input = await json(req);
+        check(Object.keys(input).length === 1 && Object.hasOwn(input, 'name'), 'Provide a name');
+        const { fingerprint } = getDevice(req);
+        store.renameDevice(fingerprint, deviceName(input.name));
+        return detail(store.device(fingerprint));
+    });
+    route('post', '/devices/:id/approve', req => {
+        const { fingerprint } = getDevice(req);
+        store.approveDevice(fingerprint);
+        return detail(store.device(fingerprint));
+    });
+    route('post', '/devices/:id/revoke', req => {
+        const { fingerprint } = getDevice(req);
+        store.revokeDevice(fingerprint);
+        return detail(store.device(fingerprint));
+    });
+    route('delete', '/devices/:id/tokens', req => {
+        const { fingerprint } = getDevice(req);
+        return { revoked: store.revokeTokens(fingerprint) };
+    });
+    route('delete', '/devices/:id/tokens/:token', req => {
+        const { fingerprint } = getDevice(req);
+        check(/^[1-9]\d{0,15}$/.test(req.params.token), 'Invalid token identifier');
+        if (!store.revokeToken(fingerprint, Number(req.params.token))) throw new HttpError(404, 'Token not found');
+        return { revoked: 1 };
+    });
+    route('delete', '/devices/:id', req => {
+        store.deleteDevice(getDevice(req).fingerprint);
+        return { ok: true };
+    });
+
     function restore(items) {
         return store.transaction(() => {
             const existing = new Set(store.endpoints().map(key));
@@ -258,7 +355,8 @@ function management(app, store, dispatcher, config, version) {
         res.setHeader('x-playground-export-warning', privacyWarning);
         return {
             schemaVersion: 1,
-            endpoints: store.endpoints().map(({ id, hits, sequence, ...item }) => safeRule(item, scrub))
+            // Rules kept disabled under the reserved /api/auth/ namespace after an upgrade cannot be imported, so leave them out.
+            endpoints: store.endpoints().filter(item => !reservedNamespace(item.path)).map(({ id, hits, sequence, ...item }) => safeRule(item, scrub))
         };
     });
     route('post', '/config/import', async req => {

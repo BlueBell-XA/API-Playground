@@ -3,6 +3,10 @@
 const { validateHeaderName, validateHeaderValue } = require('node:http');
 const { integer, settingsSpec } = require('./config');
 
+const authModes = ['inherit', 'none', 'required', 'device', 'key-or-device'];
+// /api/auth/ belongs to built-in device authentication. Compare case-insensitively so no rule resembles it.
+const reservedNamespace = path => path.split('/')[2]?.toLowerCase() === 'auth';
+
 const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 const modes = ['json', 'text', 'xml', 'html', 'binary', 'file', 'chunk', 'empty', 'sequence', 'random', 'manual'];
 const contentTypes = { json: 'application/json', text: 'text/plain', xml: 'application/xml', html: 'text/html', binary: 'application/octet-stream', file: 'application/octet-stream', chunk: 'application/octet-stream' };
@@ -96,6 +100,7 @@ function endpoint(input, config) {
     object(input, 'Endpoint');
     const path = input.path;
     check(validPath(path), 'Use a path below /api/ without empty or dot segments');
+    check(!reservedNamespace(path), 'The /api/auth/ namespace is reserved for device authentication');
     const parts = path.split('/');
     const params = new Set();
     for (const [index, part] of parts.entries()) {
@@ -114,7 +119,7 @@ function endpoint(input, config) {
     const name = string(input.name, 'Display name', 120).trim();
     check(name, 'Display name is required');
     check(input.enabled === undefined || typeof input.enabled === 'boolean', 'Enabled must be a boolean');
-    const auth = choice(input.auth ?? 'inherit', ['inherit', 'required', 'none'], 'authentication mode');
+    const auth = choice(input.auth ?? 'inherit', authModes, 'authentication mode');
     check(auth !== 'required' || config.apiKey, 'Set API_KEY at deployment before requiring authentication');
     const fault = object(input.fault ?? {}, 'Fault');
     const action = choice(fault.action ?? 'none', ['none', 'error', 'empty', 'malformed', 'content-type', 'truncate', 'corrupt', 'disconnect', 'no-response'], 'fault action');
@@ -185,4 +190,4 @@ function distribution(fileId) {
     ];
 }
 
-module.exports = { check, choice, contentTypes, distribution, endpoint, examples, fileRefs, methods, object, response, settings, string, uuid, validPath };
+module.exports = { authModes, check, reservedNamespace, choice, contentTypes, distribution, endpoint, examples, fileRefs, methods, object, response, settings, string, uuid, validPath };

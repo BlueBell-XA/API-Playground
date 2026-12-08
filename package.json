@@ -1,10 +1,10 @@
 {
   "name": "api-playground",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Self-hosted API test endpoint and binary delivery console",
   "private": true,
   "scripts": {
-    "test": "node --test test/runtime.test.js",
+    "test": "node --test test/runtime.test.js test/devices.test.js",
     "start": "node src/server.js",
     "test:browser": "playwright test"
   },

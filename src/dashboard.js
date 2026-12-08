@@ -9,6 +9,7 @@ const pages = [
     ['history', 'Request History', 'history'],
     ['files', 'Files', 'folder-outline'],
     ['pending', 'Pending Requests', 'timer-outline'],
+    ['devices', 'Devices', 'chip'],
     ['settings', 'Settings', 'cog-outline']
 ];
 
