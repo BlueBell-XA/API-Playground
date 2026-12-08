@@ -22,8 +22,9 @@
           <div class="pg-grid">
             <label>Priority<input v-model.number="draft.priority" type="number" required min="-10000" max="10000"></label>
             <label>Tags<input v-model="draft.tags" maxlength="256"></label>
-            <label>API authentication<select v-model="draft.auth"><option value="inherit">Deployment default</option><option value="required">Required</option><option value="none">Anonymous allowed</option></select></label>
+            <label>API authentication<select v-model="draft.auth"><option value="inherit">Deployment default</option><option value="none">No authentication</option><option value="required">Static API key</option><option value="device">Provisioned device token</option><option value="key-or-device">API key or device token</option></select></label>
           </div>
+          <p v-if="draft.auth === 'device' || draft.auth === 'key-or-device'" class="pg-muted">Devices send <code>Authorization: Bearer</code> with a token from <code>/api/auth/verify</code>. The test panel sends only the static API key.</p>
           <label>Description<input v-model="draft.description" maxlength="2048"></label>
           <label class="check"><input v-model="draft.enabled" type="checkbox"> Enabled</label>
           <details>

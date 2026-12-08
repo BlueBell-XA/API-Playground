@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { mkdtemp, copyFile, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -54,6 +54,26 @@ async function manage(path, method = 'GET', body, headers = {}) {
     return payload;
 }
 
+// A synthetic device identity generated for this run, using the documented protocol through the public ingress.
+const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+const deviceKey = publicKey.export({ format: 'der', type: 'spki' });
+const deviceId = createHash('sha256').update(deviceKey).digest('hex');
+const auth = (path, data) => fetch(baseApi + '/api/auth/' + path, {
+    method: 'POST', body: JSON.stringify(data), signal: AbortSignal.timeout(5000),
+    headers: { connection: 'close', 'content-type': 'application/json' }
+});
+async function deviceLogin() {
+    const challenge = await auth('challenge', { protocol_version: 1, device_id: deviceId, public_key: deviceKey.toString('base64url') });
+    const issued = await challenge.json();
+    assert.equal(challenge.status, 200, JSON.stringify(issued));
+    const message = Buffer.from(['API-PLAYGROUND-AUTH-V1', deviceId, issued.challenge_id, issued.nonce].join('\n'), 'utf8');
+    const signature = sign('sha256', message, { key: privateKey, dsaEncoding: 'der' }).toString('base64url');
+    const verified = await auth('verify', { protocol_version: 1, device_id: deviceId, challenge_id: issued.challenge_id, signature });
+    const result = await verified.json();
+    assert.equal(verified.status, 200, JSON.stringify(result));
+    return result.access_token;
+}
+
 async function health(container, expected) {
     const end = Date.now() + 35000;
     while (Date.now() < end) {
@@ -82,6 +102,9 @@ try {
         await manage('/endpoints', 'POST', {
             name: 'Upgrade fixture', method: 'GET', path: '/api/previous-release', response: { mode: 'file', fileId: file.id }
         });
+        await manage('/endpoints', 'POST', {
+            name: 'Previous auth namespace rule', method: 'POST', path: '/api/auth/challenge', auth: 'none', response: { mode: 'text', body: 'legacy' }
+        });
         assert.equal((await manage('/test', 'POST', { path: '/api/previous-release', method: 'GET' })).status, 200);
     }
     // Start the services that can be exercised without a provisioned Cloudflare tunnel.
@@ -91,7 +114,24 @@ try {
         stage = 'upgrade data compatibility';
         assert.ok((await manage('/history?search=previous-release')).length);
         assert.deepEqual(Buffer.from(await (await request('/api/previous-release')).arrayBuffer()), upgradeBytes);
+        assert.equal((await manage('/endpoints')).find(item => item.path === '/api/auth/challenge').enabled, false);
     }
+    stage = 'device provisioning through ingress';
+    const pending = await auth('challenge', { protocol_version: 1, device_id: deviceId, public_key: deviceKey.toString('base64url') });
+    assert.equal(pending.status, 202);
+    assert.equal(pending.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await pending.json(), { status: 'pending_approval', retry_after_seconds: 3 });
+    const registration = await fetch(baseAdmin + '/manage/devices', {
+        method: 'POST', body: JSON.stringify({ provisioning: 'APG1:' + deviceId, name: 'Container device' }), signal: AbortSignal.timeout(10000),
+        headers: { authorization: basic, connection: 'close', 'x-playground-action': '1', 'content-type': 'application/json' }
+    });
+    assert.equal(registration.status, 201);
+    await manage('/endpoints', 'POST', { name: 'Device heartbeat', method: 'POST', path: '/api/device-heartbeat', auth: 'device', response: { mode: 'json', body: '{"device":{{json:device.name}}}' } });
+    const deviceToken = await deviceLogin();
+    const deviceCall = token => fetch(baseApi + '/api/device-heartbeat', { method: 'POST', signal: AbortSignal.timeout(5000), headers: { connection: 'close', authorization: 'Bearer ' + token } });
+    assert.deepEqual(await (await deviceCall(deviceToken)).json(), { device: 'Container device' });
+    assert.equal((await request('/api/device-heartbeat', { method: 'POST' })).status, 401);
+    assert.equal((await manage('/history?deviceId=' + deviceId)).length, 1);
     assert.deepEqual(await (await request('/api/heartbeat')).json(), { ok: true });
     assert.deepEqual(await (await request('/api/heartbeat', { method: 'POST' })).json(), { received: true });
     stage = 'admin listener and ingress authentication';
@@ -99,7 +139,7 @@ try {
     assert.equal((await fetch(baseAdmin + '/dashboard/socket.io/?EIO=4&transport=polling', { headers: { connection: 'close' } })).status, 401);
     assert.equal((await fetch(baseAdmin + '/dashboard/overview', { headers: { authorization: basic, connection: 'close' } })).status, 200);
     assert.equal((await fetch(baseApi + '/api/ping')).status, 401);
-    for (const path of ['/health', '/_playground/ready', '/dashboard/overview', '/manage/endpoints', '/red/flows', '/dashboard/socket.io/?EIO=4&transport=polling', '/api/%2e%2e/manage/endpoints', '/api/%2fmanage/endpoints', '/%61pi/heartbeat', '/api//heartbeat', '/api/%5cmanage/endpoints']) {
+    for (const path of ['/health', '/_playground/ready', '/dashboard/overview', '/manage/endpoints', '/manage/devices', '/red/flows', '/dashboard/socket.io/?EIO=4&transport=polling', '/api/%2e%2e/manage/endpoints', '/api/%2fmanage/endpoints', '/%61pi/heartbeat', '/api//heartbeat', '/api/%5cmanage/endpoints']) {
         const status = await new Promise((resolve, reject) => {
             const req = http.get(baseApi, { path, headers: { authorization: basic, 'x-api-key': env.API_KEY } }, result => {
                 result.resume();
@@ -134,7 +174,7 @@ try {
     assert.deepEqual(Object.keys(networks).sort(), [project + '_control', project + '_origin']);
     assert.equal(docker('network', 'inspect', '--format', '{{.Internal}}', project + '_origin'), 'true');
     docker('run', '--rm', '--network', project + '_edge', '--entrypoint', 'node', '--env', 'API_KEY', image, '-e',
-        "const a=require('node:assert/strict'); Promise.all([fetch('http://ingress:8080/api/heartbeat',{headers:{'x-api-key':process.env.API_KEY}}).then(r=>a.equal(r.status,200)),fetch('http://ingress:8080/manage/endpoints').then(r=>a.equal(r.status,404)),a.rejects(fetch('http://app:1880/health',{signal:AbortSignal.timeout(2500)})),a.rejects(fetch('http://ingress:8081/health',{signal:AbortSignal.timeout(2500)}))]).catch(e=>{console.error(e);process.exit(1)})");
+        "const a=require('node:assert/strict'); Promise.all([fetch('http://ingress:8080/api/heartbeat',{headers:{'x-api-key':process.env.API_KEY}}).then(r=>a.equal(r.status,200)),fetch('http://ingress:8080/manage/endpoints').then(r=>a.equal(r.status,404)),fetch('http://ingress:8080/api/auth/challenge',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(r=>a.equal(r.status,400)),a.rejects(fetch('http://app:1880/health',{signal:AbortSignal.timeout(2500)})),a.rejects(fetch('http://ingress:8081/health',{signal:AbortSignal.timeout(2500)}))]).catch(e=>{console.error(e);process.exit(1)})");
     stage = 'origin interruption and ingress recovery';
     compose('stop', 'app');
     await health(ingress, 'unhealthy');
@@ -164,7 +204,10 @@ try {
     assert.equal((await request('/api/ping')).status, 404);
     assert.deepEqual(Buffer.from(await (await request('/api/example-binary')).arrayBuffer()), bytes);
     assert.ok((await manage('/history?search=persisted')).length);
-    console.log('Container acceptance passed: standalone Compose, isolated ingress, early authentication, origin recovery, binary delivery and volume replacement.');
+    assert.deepEqual(await (await deviceCall(deviceToken)).json(), { device: 'Container device' });
+    assert.equal((await manage('/devices/' + deviceId)).status, 'approved');
+    assert.equal((await deviceCall(await deviceLogin())).status, 200);
+    console.log('Container acceptance passed: standalone Compose, isolated ingress, early authentication, device provisioning, origin recovery, binary delivery and volume replacement.');
 } catch (error) {
     console.error('Container acceptance failed during ' + stage);
     console.error(compose('logs', '--no-color', '--tail', '40'));

@@ -13,6 +13,15 @@ The supplied Compose file binds both published ports to loopback by default.
   With a deployment key, requests lacking valid credentials use an independent
   rate allowance and a smaller concurrency share. These are per-instance
   limits. Forwarded IP headers are treated as untrusted request data.
+- Device authentication: devices prove possession of an ECDSA P-256 private
+  key that never leaves them. Only an administrator can register or approve a
+  fingerprint, and polling grants no trust. Challenges are random, bound to the
+  device, single-use and expire after 60 seconds. Access tokens are opaque
+  random values. SQLite stores only their SHA-256 hashes, and authentication
+  traffic is excluded from history. A bearer token works for whoever holds it
+  until it expires or is revoked. Protecting the private key and the token on
+  the device is the client's responsibility. Revoke a device whose key may be
+  exposed. See [the protocol](docs/device-authentication.md).
 - Ingress accepts only validated paths below the literal `/api/` namespace.
   The edge network has no direct access to the administration listener. The
   ingress probes origin readiness on a loopback-only health listener.

@@ -55,7 +55,9 @@ export default {
         security() {
             const config = this.info
             return [
-                ['Default API authentication',config.apiAuth?'Required':'Anonymous allowed'], ['Request limit (bytes)',number(config.requestBytes)],
+                ['Default API authentication',{required:'Static API key',device:'Provisioned device token','key-or-device':'API key or device token',none:'No authentication'}[config.defaultAuth]],
+                ['Device token lifetime (s)',number(config.tokenSeconds)], ['Active tokens per device',number(config.deviceTokens)],
+                ['Authentication requests/min',number(config.authRateLimit)], ['Request limit (bytes)',number(config.requestBytes)],
                 ['Rate limit (requests/min)',number(config.rateLimit)], ['Concurrent requests',number(config.concurrent)],
                 ['Pending manual requests',number(config.maxPending)], ['Maximum configured delay (ms)',number(config.maxDelay)],
                 ['File storage ceiling (bytes)',number(config.maxStoredBytes)]

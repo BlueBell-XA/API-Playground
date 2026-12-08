@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0
+
+- Add automatic device provisioning: devices generate an ECDSA P-256 identity, show an `APG1:` fingerprint QR code and poll `POST /api/auth/challenge` until an administrator registers and approves the fingerprint.
+- Add challenge-response authentication at `POST /api/auth/verify` with single-use 60-second challenges and opaque 24-hour bearer tokens. Only SHA-256 token hashes are stored. Expiry, per-device token limits, revocation and cleanup are automatic.
+- Add a Devices dashboard page and matching management API to register, approve, rename, revoke, re-enable and delete devices, revoke tokens and inspect status, metadata and recent requests.
+- Add endpoint authentication modes for provisioned device tokens and for either credential, with `API_AUTH_DEFAULT` for the deployment default. Existing modes and API keys behave as before.
+- Associate history entries with the authenticated device, filter history by device and expose `{{device.id}}` and `{{device.name}}` to response templates.
+- Reserve the `/api/auth/` namespace. Earlier rules under it are kept but disabled on upgrade.
+- Give anonymous authentication requests their own rate allowance (`MAX_AUTH_REQUESTS_PER_MINUTE`), a per-fingerprint limit, small body limits and bounded outstanding challenges.
+- Migrate 1.0.1 databases in place. Publish the protocol in `docs/device-authentication.md` with test vectors.
+
 ## 1.0.1
 
 - Bound response templates and HTTP headers as they render, including JSON-encoded substitutions.

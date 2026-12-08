@@ -1,7 +1,7 @@
 name: api-playground
 services:
   app:
-    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.0.1}
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.1.0}
     init: true
     restart: unless-stopped
     read_only: true
@@ -14,6 +14,10 @@ services:
       NODE_RED_CREDENTIAL_SECRET: ${NODE_RED_CREDENTIAL_SECRET:?Set NODE_RED_CREDENTIAL_SECRET}
       API_KEY: ${API_KEY:-}
       API_AUTH_ENABLED: ${API_AUTH_ENABLED:-true}
+      API_AUTH_DEFAULT: ${API_AUTH_DEFAULT:-}
+      DEVICE_TOKEN_TTL_SECONDS: ${DEVICE_TOKEN_TTL_SECONDS:-86400}
+      MAX_DEVICE_TOKENS: ${MAX_DEVICE_TOKENS:-4}
+      MAX_AUTH_REQUESTS_PER_MINUTE: ${MAX_AUTH_REQUESTS_PER_MINUTE:-600}
       TZ: ${TZ:-Etc/UTC}
       LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-7}
       LOG_MAX_ENTRIES: ${LOG_MAX_ENTRIES:-5000}
@@ -33,7 +37,7 @@ services:
       - playground-data:/data
     networks: [origin, control]
   ingress:
-    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.0.1}
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.1.0}
     command: ["node", "src/ingress.js"]
     init: true
     restart: unless-stopped

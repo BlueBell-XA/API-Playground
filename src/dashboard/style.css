@@ -52,5 +52,11 @@
 .pg details { padding-bottom:7px; border-bottom:1px solid var(--line); margin-bottom:8px; }
 .pg .pg-chart { height:80px; display:flex; gap:6px; align-items:end; padding:4px 0; border-bottom:1px solid var(--line); }
 .pg .pg-chart span { flex:1; background:#a5a1e2; border-radius:3px 3px 0 0; min-height:2px; }
+.pg .pg-badge { display:inline-block; border-radius:999px; padding:0 8px; font-size:12px; font-weight:700; background:#eef1f7; color:#435167; }
+.pg .pg-state-active { background:#e3f4eb; color:#125945; }
+.pg .pg-state-revoked { background:#fae7eb; color:#8c2027; }
+.pg .pg-state-pending, .pg .pg-state-no-token { background:#fff4dc; color:#6d4a00; }
+.pg .pg-state-never-authenticated { background:#e8e7fc; color:#35318e; }
+.pg .pg-observed { padding:4px 0; overflow-wrap:anywhere; }
 @media(max-width:850px) { .pg .pg-split { grid-template-columns:minmax(0,1fr); } }
 @media(max-width:1050px) { .pg .pg-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } }
