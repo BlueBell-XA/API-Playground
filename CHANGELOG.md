@@ -7,7 +7,7 @@
 - Add a Devices dashboard page and matching management API to register, approve, rename, revoke, re-enable and delete devices, revoke tokens and inspect status, metadata and recent requests.
 - Add endpoint authentication modes for provisioned device tokens and for either credential, with `API_AUTH_DEFAULT` for the deployment default. Existing modes and API keys behave as before.
 - Associate history entries with the authenticated device, filter history by device and expose `{{device.id}}` and `{{device.name}}` to response templates.
-- Reserve the `/api/auth/` namespace. Earlier rules under it are kept but disabled on upgrade.
+- Reserve the `/api/auth/` namespace. Earlier rules under it are kept but disabled on upgrade and omitted from configuration exports.
 - Give anonymous authentication requests their own rate allowance (`MAX_AUTH_REQUESTS_PER_MINUTE`), a per-fingerprint limit, small body limits and bounded outstanding challenges.
 - Migrate 1.0.1 databases in place. Publish the protocol in `docs/device-authentication.md` with test vectors.
 

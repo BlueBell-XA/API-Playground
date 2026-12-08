@@ -239,7 +239,7 @@ Endpoints page sends only the static API key.
 API key, are never recorded in Request History, always respond with
 `Cache-Control: no-store` and have their own rate allowance. Endpoint rules
 cannot use that namespace. On upgrade, any existing rule under `/api/auth/` is
-kept but disabled.
+kept but disabled, and configuration exports leave it out.
 
 Equivalent management operations for a future commissioning app are
 documented in the protocol, under

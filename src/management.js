@@ -5,7 +5,7 @@ const { integer } = require('./config');
 const { HttpError, body, deploymentRedactor, parseJSON, parseTarget, sendJSON } = require('./http-utils');
 const { download, metadata, upload } = require('./files');
 const { fingerprintPattern, parseProvisioning } = require('./devices');
-const { check, choice, distribution, endpoint, examples, fileRefs, object, response, settings, string, uuid } = require('./model');
+const { check, choice, distribution, endpoint, examples, fileRefs, object, reservedNamespace, response, settings, string, uuid } = require('./model');
 
 const endpointLimit = 500;
 const deviceLimit = 1000;
@@ -355,7 +355,8 @@ function management(app, store, dispatcher, config, version) {
         res.setHeader('x-playground-export-warning', privacyWarning);
         return {
             schemaVersion: 1,
-            endpoints: store.endpoints().map(({ id, hits, sequence, ...item }) => safeRule(item, scrub))
+            // Rules kept disabled under the reserved /api/auth/ namespace after an upgrade cannot be imported, so leave them out.
+            endpoints: store.endpoints().filter(item => !reservedNamespace(item.path)).map(({ id, hits, sequence, ...item }) => safeRule(item, scrub))
         };
     });
     route('post', '/config/import', async req => {

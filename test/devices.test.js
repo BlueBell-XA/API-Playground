@@ -184,6 +184,12 @@ test('upgrades a v1.0.1 database in place without losing rules, queues, settings
     assert.deepEqual(settings.variables, { stage: 'synthetic' });
     assert.equal((await operation('/history?search=legacy-history')).length, 1);
     assert.equal((await operation('/files'))[0].id, legacyFile);
+    // The application's own export must import again, so the retained reserved rule is left out.
+    const exported = await operation('/config');
+    assert.equal(exported.endpoints.some(item => item.path.startsWith('/api/auth')), false);
+    assert.equal(exported.endpoints.length, 6);
+    const preview = await operation('/config/import', 'POST', { document: exported });
+    assert.ok(preview.actions.every(action => action.action === 'skip'));
 });
 
 test('publishes a test vector that the server implementation verifies', async () => {

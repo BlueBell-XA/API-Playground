@@ -190,4 +190,4 @@ function distribution(fileId) {
     ];
 }
 
-module.exports = { authModes, check, choice, contentTypes, distribution, endpoint, examples, fileRefs, methods, object, response, settings, string, uuid, validPath };
+module.exports = { authModes, check, reservedNamespace, choice, contentTypes, distribution, endpoint, examples, fileRefs, methods, object, response, settings, string, uuid, validPath };
