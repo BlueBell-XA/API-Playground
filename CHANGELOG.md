@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Upgrade the Debian glibc and util-linux package families to their available security fixes. The 1.2.0 release workflow correctly blocked image publication on fixable high-severity findings; no 1.2.0 image was published.
+
 ## 1.2.0
 
 - Add opt-in Smarta V2 sensor commissioning with unique factory reservations, explicit Gateway/asset assignment, authenticated proof/grant exchanges and durable operation delivery.

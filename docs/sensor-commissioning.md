@@ -1,6 +1,6 @@
 # Smarta V2 sensor commissioning
 
-Version 1.2.0 adds an opt-in bench backend for the existing Smarta Gateway V2
+Version 1.2.1 adds an opt-in bench backend for the existing Smarta Gateway V2
 contract. It authenticates sensor authorisation; LoRa telemetry remains plaintext.
 Gateway device authentication continues to use the existing P-256/bearer protocol.
 No Gateway firmware change is required.
@@ -97,7 +97,7 @@ test volume. Restrict access to the volume and backups. The normal configuration
 export intentionally excludes this database, so it is not a credential backup.
 Use a consistent backup/snapshot of the complete stopped application volume.
 
-Upgrade the `app` and `ingress` containers to the same `1.2.0` image, retaining
+Upgrade the `app` and `ingress` containers to the same `1.2.1` image, retaining
 the existing `/data` mount, credentials, ports and tunnel configuration. The
 feature starts disabled on first upgrade. Existing 1.1 device tokens and endpoint
 configuration are retained; enabling the sensor service changes heartbeat routing.
