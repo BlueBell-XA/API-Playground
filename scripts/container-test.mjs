@@ -197,6 +197,21 @@ try {
     const partial = await request('/api/example-binary', { headers: { range: 'bytes=1024-' } });
     assert.equal(partial.status, 206);
     assert.equal(partial.headers.get('content-range'), 'bytes 1024-1030/1031');
+    stage = 'Smarta sensor registry and ingress';
+    const factoryDevice = '02' + randomBytes(5).toString('hex');
+    const factoryRecord = { device: factoryDevice, serial: 'CONTAINER-' + randomBytes(4).toString('hex'),
+        product: 257, hardware_revision: 'test', candidate_key: randomBytes(16).toString('hex') };
+    await manage('/sensors/config', 'PUT', { enabled: true });
+    const reserved = await manage('/factory/sensors/' + factoryDevice, 'PUT', factoryRecord);
+    assert.equal(reserved.factory_key, factoryRecord.candidate_key);
+    await manage('/factory/sensors/' + factoryDevice + '/completion', 'PUT', factoryRecord);
+    const sensorView = await manage('/sensors');
+    assert.equal(sensorView.sensors[0].state, 'registered');
+    assert.ok(!JSON.stringify(sensorView).includes(factoryRecord.candidate_key));
+    const builtInHeartbeat = await request('/api/heartbeat', { method: 'POST', body: JSON.stringify({}),
+        headers: { 'x-api-key': '', authorization: 'Bearer ' + deviceToken, 'content-type': 'application/json' } });
+    assert.equal(builtInHeartbeat.status, 200);
+    assert.equal((await builtInHeartbeat.json()).sensor_sync.version, 1);
     stage = 'container replacement';
     compose('up', '-d', '--force-recreate', '--wait', '--wait-timeout', '90', '--pull', 'never', 'app', 'ingress');
     assert.notEqual(compose('ps', '-q', 'app'), app);
@@ -207,6 +222,11 @@ try {
     assert.deepEqual(await (await deviceCall(deviceToken)).json(), { device: 'Container device' });
     assert.equal((await manage('/devices/' + deviceId)).status, 'approved');
     assert.equal((await deviceCall(await deviceLogin())).status, 200);
+    const retainedFactory = await manage('/factory/sensors/' + factoryDevice, 'PUT', factoryRecord);
+    assert.equal(retainedFactory.factory_key, factoryRecord.candidate_key);
+    assert.equal(retainedFactory.state, 'registered');
+    assert.equal((await manage('/sensors')).enabled, true);
+    await manage('/sensors/config', 'PUT', { enabled: false });
     console.log('Container acceptance passed: standalone Compose, isolated ingress, early authentication, device provisioning, origin recovery, binary delivery and volume replacement.');
 } catch (error) {
     console.error('Container acceptance failed during ' + stage);

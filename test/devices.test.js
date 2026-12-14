@@ -350,9 +350,10 @@ test('authenticates by P-256 challenge-response and rejects bad, foreign, expire
     assert.match(token.access_token, /^[A-Za-z0-9_-]{43}$/);
     await rejected(await verifyRequest(device, issued));
 
+    // Use an unambiguous past epoch rather than a 1 ms cross-process boundary.
     const expiring = await issue(device);
     const db = database();
-    try { db.prepare('UPDATE device_challenges SET expires_at=? WHERE id=?').run(Date.now() - 1, expiring.challenge_id); } finally { db.close(); }
+    try { db.prepare('UPDATE device_challenges SET expires_at=? WHERE id=?').run(1, expiring.challenge_id); } finally { db.close(); }
     await rejected(await verifyRequest(device, expiring));
 
     const contested = await issue(device);
@@ -418,7 +419,7 @@ test('rejects expired and revoked tokens, revokes devices and reauthenticates wi
     const first = (await login(device)).access_token;
     assert.equal(await call(first), 200);
     const db = database();
-    try { db.prepare('UPDATE device_tokens SET expires_at=? WHERE fingerprint=?').run(Date.now() - 1, device.id); } finally { db.close(); }
+    try { db.prepare('UPDATE device_tokens SET expires_at=? WHERE fingerprint=?').run(1, device.id); } finally { db.close(); }
     assert.equal(await call(first), 401);
     let detail = await operation('/devices/' + device.id);
     assert.equal(detail.activeTokens, 0);

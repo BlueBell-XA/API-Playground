@@ -6,6 +6,7 @@ const { setTimeout: wait } = require('node:timers/promises');
 const { contentTypes, methods } = require('./model');
 const { chunk, range, readSlice, withFile } = require('./files');
 const { createDeviceAuth, reservedAuthPath, tokenShaped } = require('./devices');
+const { createSensorService } = require('./sensors');
 const { HttpError, body, deploymentRedactor, equal, headerBytes, lookup, parseJSON, parseTarget, render, responseHeaderBytes, sendJSON } = require('./http-utils');
 
 function routeParams(pattern, path) {
@@ -65,6 +66,7 @@ function createDispatcher(store, config) {
     const authentication = { count: 0, active: 0, limit: config.authRateLimit };
     const anonymousConcurrent = Math.max(1, Math.min(8, Math.floor(config.concurrent / 4)));
     const auth = createDeviceAuth(store, config);
+    const sensors = createSensorService(store, config);
     let anonymousPending = 0;
     let windowStarted = performance.now();
     let lastPrune = 0;
@@ -203,6 +205,19 @@ function createDispatcher(store, config) {
         if (!methods.includes(req.method)) {
             res.setHeader('allow', methods.join(', '));
             return rejectEarly(res, 405, 'Unsupported method');
+        }
+        if (sensors.handles(target.path)) {
+            // Reserved sensor exchanges contain credentials and authenticators.
+            // Apply normal admission limits, but never create a history entry.
+            const controller = new AbortController();
+            active.add(controller); lane.active++;
+            res.once('close', () => { if (!res.writableFinished) controller.abort(); });
+            try { await sensors.handle(req, res, target, credentials); }
+            finally {
+                active.delete(controller); lane.active--;
+                if (device) { try { store.touchDevice(device.id); } catch { /* No secret diagnostics. */ } }
+            }
+            return;
         }
         if (!mayMatch(req, target, credentials)) return rejectEarly(res, 401, 'Invalid API credentials');
         if (Number(req.headers['content-length']) > config.requestBytes) return rejectEarly(res, 413, 'Request body exceeds the limit');
@@ -429,6 +444,7 @@ function createDispatcher(store, config) {
 
     return {
         dispatch,
+        sensors,
         observedDevices: () => auth.observed(),
         forgetObserved: fingerprint => auth.forget(fingerprint),
         pending: () => [...pending.values()].map(({ entry, expiresAt }) => ({ ...entry, expiresAt })),
@@ -437,7 +453,7 @@ function createDispatcher(store, config) {
             if (!item?.active()) throw new HttpError(409, 'The client is no longer waiting');
             return item.deliver(reply);
         },
-        stop: () => { stopping = true; for (const controller of active) controller.abort(); }
+        stop: () => { stopping = true; for (const controller of active) controller.abort(); sensors.close(); }
     };
 }
 
