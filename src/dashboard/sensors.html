@@ -1,0 +1,101 @@
+<template>
+  <main class="pg">
+    <header class="pg-head"><h1>Smarta Sensors</h1><button :disabled="busy" @click="poll">Refresh</button></header>
+    <p>Register each sensor, assign it to an approved Gateway, then open the physical pairing window.</p>
+    <p v-if="error" class="pg-error" role="alert">{{ error }}</p>
+    <p v-if="notice" class="pg-notice" role="status">{{ notice }}</p>
+    <section class="pg-card">
+      <h2>Sensor service</h2>
+      <p>Enabling this service handles Gateway heartbeats and telemetry directly. Existing configurable heartbeat and telemetry rules remain saved.</p>
+      <button :disabled="busy" @click="enable">{{ state.enabled ? 'Disable sensor service' : 'Enable sensor service' }}</button>
+    </section>
+    <section class="pg-card">
+      <h2>Factory registration</h2>
+      <p>Import the private portal-registration.json produced for this physical sensor. The key is retained privately and never displayed in the sensor list.</p>
+      <label>Factory registration JSON <input type="file" accept=".json,application/json" :disabled="busy" @change="factoryFile"></label>
+      <p>Program and verify the matching factory partition before marking a reservation as programmed.</p>
+    </section>
+    <section class="pg-card">
+      <h2>Measurement schemas</h2>
+      <label>Admit schema JSON <input type="file" accept=".json,application/json" :disabled="busy" @change="schemaFile"></label>
+      <ul><li v-for="schema in state.schemas" :key="schema.product+':'+schema.schema">Product {{ schema.product }} · schema {{ schema.schema }} · {{ schema.fields.length }} fields</li></ul>
+    </section>
+    <section class="pg-card">
+      <h2>Authorise a sensor</h2>
+      <form @submit.prevent="assign">
+        <label>Sensor <select v-model="assignment.device" required><option value="">Select sensor</option><option v-for="sensor in state.sensors" :key="sensor.device" :value="sensor.device">{{ sensor.serial }} · {{ sensor.device }}</option></select></label>
+        <label>Gateway <select v-model="assignment.gateway" required><option value="">Select approved Gateway</option><option v-for="gateway in gateways" :key="gateway.id" :value="gateway.id">{{ gateway.name || gateway.id }}</option></select></label>
+        <label>Asset name <input v-model="assignment.asset" maxlength="80" required></label>
+        <label>Schema version <input v-model.number="assignment.schema" type="number" min="1" max="65535" required></label>
+        <button class="primary" :disabled="busy">Authorise pairing</button>
+      </form>
+    </section>
+    <section v-for="sensor in state.sensors" :key="sensor.device" class="pg-card">
+      <h2>{{ sensor.serial }}</h2>
+      <p><code>{{ sensor.device }}</code> · {{ sensor.state }} · {{ sensor.status }} · generation {{ sensor.generation }}</p>
+      <p v-if="sensor.gateway">Asset: {{ sensor.asset }} · Gateway <code>{{ sensor.gateway }}</code></p>
+      <button v-if="sensor.state === 'reserved'" :disabled="busy" @click="complete(sensor)">Mark factory partition programmed</button>
+      <button v-if="sensor.status === 'authorised'" :disabled="busy" @click="revoke(sensor)">Revoke sensor</button>
+    </section>
+    <section class="pg-card">
+      <h2>Gateway progress</h2>
+      <div v-for="gateway in state.gateways" :key="gateway.gateway"><p><code>{{ gateway.gateway }}</code> · last heartbeat {{ utc(gateway.seen) }}</p><pre>{{ pretty(gateway) }}</pre></div>
+      <p v-for="operation in state.operations" :key="operation.id">{{ operation.type }} · {{ operation.device || 'schema' }} · {{ operation.state }}</p>
+    </section>
+    <section class="pg-card">
+      <h2>Recent sensor readings</h2>
+      <p v-if="!state.readings.length">No sensor telemetry received.</p>
+      <article v-for="reading in state.readings" :key="reading.device+':'+reading.generation+':'+reading.counter">
+        <h3>{{ reading.device }} · {{ utc(reading.received) }}</h3>
+        <p>Generation {{ reading.generation }}, counter {{ reading.counter }}, {{ reading.status }}, {{ reading.rssi_dbm }} dBm</p>
+        <ul><li v-for="field in reading.fields" :key="field.id">Field {{ field.id }}: {{ field.value === null ? 'unavailable' : field.value }} · unit {{ field.unit }} · quality {{ field.quality }}</li></ul>
+      </article>
+    </section>
+  </main>
+</template>
+<script>
+export default {
+    mixins:[pg],
+    data:()=>({ live:true, state:{enabled:false,sensors:[],schemas:[],gateways:[],operations:[],readings:[]}, gateways:[],
+        assignment:{device:'',gateway:'',asset:'',schema:1} }),
+    methods:{
+        async load() {
+            const [state,devices] = await Promise.all([request('/sensors'),request('/devices')])
+            this.state = state
+            this.gateways = devices.filter(device => device.status === 'approved')
+        },
+        async enable() {
+            await this.act(async()=>{ await request('/sensors/config','PUT',{enabled:!this.state.enabled}); await this.load() }, 'Sensor service updated')
+        },
+        async factoryFile(event) {
+            const input = event.target, file = input.files[0]
+            if (!file) return
+            await this.act(async()=>{
+                const record = JSON.parse(await file.text())
+                const reservation = await request('/factory/sensors/'+record.device,'PUT',record)
+                // Never rotate a retained key silently: reconcile an older bundle first.
+                if (reservation.factory_key !== record.candidate_key) throw new Error('Existing factory key differs from this bundle. Do not program it.')
+                await this.load()
+            }, 'Factory key reserved. Program and verify the matching partition next.')
+            input.value = ''
+        },
+        async schemaFile(event) {
+            const input = event.target, file = input.files[0]
+            if (!file) return
+            await this.act(async()=>{ await request('/sensor-schemas','POST',JSON.parse(await file.text())); await this.load() }, 'Schema admitted')
+            input.value = ''
+        },
+        async complete(sensor) {
+            if (!window.confirm('Has this exact sensor factory partition been programmed and read back successfully?')) return
+            await this.act(async()=>{ await request('/factory/sensors/'+sensor.device+'/completion','PUT',sensor); await this.load() }, 'Factory registration completed')
+        },
+        async assign() {
+            await this.act(async()=>{ await request('/sensors/'+this.assignment.device+'/assignment','PUT',this.assignment); await this.load() }, 'Sensor authorised. Open the Gateway LoRa window, then hold the sensor button for 3–8 seconds and release.')
+        },
+        async revoke(sensor) {
+            if (!window.confirm('Revoke this sensor? The Gateway applies revocation on its next successful heartbeat.')) return
+            await this.act(async()=>{ await request('/sensors/'+sensor.device+'/revoke','POST'); await this.load() }, 'Revocation queued')
+        }
+    }
+}
+</script>

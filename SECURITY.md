@@ -47,3 +47,10 @@ installs. Review the release workflow’s image scan results for unfixed finding
 Report a suspected vulnerability privately through the repository's GitHub
 security reporting interface, if available, or via a private channel with the
 maintainers. Do not attach production credentials, firmware or request history.
+
+The opt-in Smarta sensor backend stores plaintext factory/session credentials in
+the private `/data/sensors.sqlite` database. Treat the complete volume and its
+backups as secret. Credential exchanges bypass request history and normal
+configuration exports. Gateway API tokens cannot reserve factory keys; the
+deployment API key cannot impersonate a Gateway. Revocation is applied at the
+Gateway's next successful heartbeat. See `docs/sensor-commissioning.md`.

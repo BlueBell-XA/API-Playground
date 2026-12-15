@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.1
+
+- Upgrade the Debian glibc and util-linux package families to their available security fixes. The 1.2.0 release workflow correctly blocked image publication on fixable high-severity findings; no 1.2.0 image was published.
+
+## 1.2.0
+
+- Add opt-in Smarta V2 sensor commissioning with unique factory reservations, explicit Gateway/asset assignment, authenticated proof/grant exchanges and durable operation delivery.
+- Add the Smarta Sensors console for factory import, immutable schema admission, authorisation, progress, recent telemetry and queued revocation.
+- Add private durable sensor storage, authenticated telemetry receipts, strict attribution and full uint64 counter handling. Sensor credentials and transcripts never enter generic request history or configuration exports.
+- Preserve existing Gateway authentication and mock endpoints. Enabling the sensor service selects built-in heartbeat/telemetry handling; see `docs/sensor-commissioning.md` for scope and limits.
+
 ## 1.1.0
 
 - Add automatic device provisioning: devices generate an ECDSA P-256 identity, show an `APG1:` fingerprint QR code and poll `POST /api/auth/challenge` until an administrator registers and approves the fingerprint.

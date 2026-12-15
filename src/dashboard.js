@@ -10,6 +10,7 @@ const pages = [
     ['files', 'Files', 'folder-outline'],
     ['pending', 'Pending Requests', 'timer-outline'],
     ['devices', 'Devices', 'chip'],
+    ['sensors', 'Smarta Sensors', 'radar'],
     ['settings', 'Settings', 'cog-outline']
 ];
 

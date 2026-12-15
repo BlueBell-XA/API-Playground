@@ -101,6 +101,15 @@ function management(app, store, dispatcher, config, version) {
         if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) throw new HttpError(415, 'Expected application/json');
         return object(parseJSON((await body(req, jsonLimit)).toString()), 'Request');
     }
+    // Uses the same Basic authentication and same-origin mutation checks as
+    // the rest of /manage. Registry views deliberately omit factory/session keys.
+    route('get', '/sensors', () => dispatcher.sensors.view());
+    route('put', '/sensors/config', async req => dispatcher.sensors.setEnabled((await json(req)).enabled));
+    route('put', '/factory/sensors/:device', async req => dispatcher.sensors.reserve(req.params.device, await json(req)));
+    route('put', '/factory/sensors/:device/completion', async req => dispatcher.sensors.complete(req.params.device, await json(req)));
+    route('post', '/sensor-schemas', async req => dispatcher.sensors.putSchema(await json(req)));
+    route('put', '/sensors/:device/assignment', async req => dispatcher.sensors.assign(req.params.device, await json(req)));
+    route('post', '/sensors/:device/revoke', req => dispatcher.sensors.revoke(req.params.device));
     const scrubber = () => deploymentRedactor(store.config(), config);
     function cleanEntries(entries) {
         const settings = store.config();

@@ -16,7 +16,7 @@ LABEL org.opencontainers.image.title="API Playground" \
       org.opencontainers.image.description="Self-hosted API test endpoint and binary delivery console" \
       org.opencontainers.image.source="https://github.com/BlueBell-XA/API-Playground" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.version="1.1.0" \
+      org.opencontainers.image.version="1.2.1" \
       org.opencontainers.image.revision=$BUILD_REVISION
 ENV NODE_ENV=production DATA_DIR=/data PLAYGROUND_BUILD=$BUILD_REVISION
 WORKDIR /opt/playground
@@ -26,6 +26,7 @@ COPY --from=dependencies /opt/playground/node_modules ./node_modules
 RUN apt-get update -qq \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
+        libc-bin libc6 bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
     && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
     && mkdir /data && chown node:node /data && chmod 0700 /data
 COPY LICENSE THIRD-PARTY.md ./
