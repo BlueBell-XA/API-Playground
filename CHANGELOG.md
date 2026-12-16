@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Add opt-in Smarta Gateway and sensor remote management, including command authoring, result history and requested and confirmed configuration versions.
+- Discover commands through heartbeat and store authenticated results durably with exact replay receipts. Accept Gateway operational telemetry independently of heartbeat and sensor telemetry.
+- Preserve existing registrations and telemetry during upgrade. See the [remote management guide](docs/remote-management.md) for activation and backup details.
+
 ## 1.2.1
 
 - Upgrade the Debian glibc and util-linux package families to their available security fixes. The 1.2.0 release workflow correctly blocked image publication on fixable high-severity findings; no 1.2.0 image was published.

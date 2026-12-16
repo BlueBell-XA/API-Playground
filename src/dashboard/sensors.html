@@ -10,6 +10,71 @@
       <button :disabled="busy" @click="enable">{{ state.enabled ? 'Disable sensor service' : 'Enable sensor service' }}</button>
     </section>
     <section class="pg-card">
+      <h2>Remote management</h2>
+      <button type="button" :disabled="busy || !state.enabled" @click="toggleRemote">{{ state.remote_enabled ? 'Disable remote management' : 'Enable remote management' }}</button>
+      <label>Management Gateway <select v-model="remoteGateway" @change="selectRemoteGateway">
+        <option value="">Select approved Gateway</option>
+        <option v-for="gateway in gateways" :key="gateway.id" :value="gateway.id">{{ gateway.name || gateway.id }}</option>
+      </select></label>
+      <form v-if="remoteGateway" @submit.prevent="assignFirmware">
+        <label>Gateway OTA version <input v-model.trim="firmwareVersion" placeholder="MAJOR.MINOR.PATCH"></label>
+        <button :disabled="busy || !state.enabled">{{ firmwareVersion ? 'Assign Gateway firmware' : 'Clear firmware assignment' }}</button>
+      </form>
+      <p v-if="remote.firmware_version">Assigned Gateway OTA version {{ remote.firmware_version }}</p>
+      <p v-if="remoteGateway && !remote.gateway">Waiting for this Gateway to advertise management support.</p>
+      <template v-if="remote.gateway">
+        <p>Gateway configuration · requested {{ remote.gateway.requested }} · confirmed {{ remote.gateway.applied }}</p>
+        <p v-if="!remote.gateway.ready">The Gateway has not reported ready command storage.</p>
+        <p v-if="remote.gateway.config_error !== 'none'" class="pg-error">{{ remote.gateway.config_error }}</p>
+        <p v-for="sensor in remote.inventory" :key="sensor.device+':'+sensor.generation">
+          {{ sensor.device }} · generation {{ sensor.generation }} · requested {{ sensor.requested }}
+          · confirmed {{ sensor.applied }}<template v-if="sensor.interval"> · {{ sensor.interval }} s interval</template>
+        </p>
+        <form @submit.prevent="queueRemote">
+          <label>Target <select v-model="remoteTarget" @change="remoteAction = remoteTarget ? 'sensor.information' : 'gateway.status'">
+            <option value="">Gateway</option>
+            <option v-for="sensor in remoteTargets" :key="sensor.device" :value="sensor.device">{{ sensor.serial }} · generation {{ sensor.generation }}</option>
+          </select></label>
+          <label>Command <select v-model="remoteAction">
+            <option v-for="action in remoteActions" :key="action[0]" :value="action[0]">{{ action[1] }}</option>
+          </select></label>
+          <label>Expires in minutes <input v-model.number="remoteExpiry" type="number" min="1" max="10080" required></label>
+          <label v-if="remoteAction === 'gateway.inventory'">Slot <input v-model.number="remoteSlot" type="number" min="0" max="15" required></label>
+          <fieldset v-if="remoteAction === 'gateway.configure'">
+            <legend>Gateway settings</legend>
+            <label>Operational telemetry interval (s) <input v-model.number="gatewaySettings.metrics_interval_s" type="number" min="60" max="3600" required></label>
+            <label><input v-model="gatewaySettings.sound_startup" type="checkbox"> Startup sound</label>
+            <label><input v-model="gatewaySettings.sound_button" type="checkbox"> Button sound</label>
+            <label><input v-model="gatewaySettings.sound_alerts" type="checkbox"> Alert sounds</label>
+          </fieldset>
+          <fieldset v-if="remoteAction === 'sensor.configure'">
+            <legend>Sensor settings</legend>
+            <label>Reporting interval (s) <input v-model.number="sensorSettings.interval" type="number" min="10" max="86400" required></label>
+            <label>Threshold field ID <input v-model.number="sensorSettings.field" type="number" min="1" max="255"></label>
+            <template v-if="sensorSettings.field">
+              <label>Low <input v-model.number="sensorSettings.low" type="number" required></label>
+              <label>High <input v-model.number="sensorSettings.high" type="number" required></label>
+            </template>
+            <div v-for="(setting, index) in sensorSettings.settings" :key="index">
+              <label>Setting {{ index + 1 }} ID <input v-model.number="setting.id" type="number" min="1" max="255"></label>
+              <label v-if="setting.id">Value <input v-model.number="setting.value" type="number" required></label>
+            </div>
+          </fieldset>
+          <button class="primary" :disabled="busy || !state.remote_enabled">Queue command</button>
+        </form>
+        <h3>Command results</h3>
+        <p v-if="!remote.commands.length">No commands queued.</p>
+        <article v-for="command in remote.commands" :key="command.id">
+          <p><code>{{ command.id }}</code> · {{ command.type }} · {{ command.parameters.target?.device || 'Gateway' }} · {{ command.state }}</p>
+          <p v-if="!command.report">Expires {{ utc(command.parameters.expires_utc * 1000) }} UTC</p>
+          <details v-if="command.report"><summary>{{ command.report.error === 'none' ? 'Result' : command.report.error }}</summary><pre>{{ pretty(command.report) }}</pre></details>
+        </article>
+        <h3>Gateway telemetry</h3>
+        <p v-if="!remote.metrics.length">No operational telemetry received.</p>
+        <details v-for="sample in remote.metrics" :key="sample.id"><summary>{{ utc(sample.received * 1000) }} UTC · {{ sample.ppp ? 'PPP connected' : 'PPP down' }} · {{ sample.faults }} fault bits</summary><pre>{{ pretty(sample) }}</pre></details>
+      </template>
+    </section>
+    <section class="pg-card">
       <h2>Factory registration</h2>
       <p>Import the private portal-registration.json produced for this physical sensor. The key is retained privately and never displayed in the sensor list.</p>
       <label>Factory registration JSON <input type="file" accept=".json,application/json" :disabled="busy" @change="factoryFile"></label>
@@ -57,12 +122,85 @@
 export default {
     mixins:[pg],
     data:()=>({ live:true, state:{enabled:false,sensors:[],schemas:[],gateways:[],operations:[],readings:[]}, gateways:[],
-        assignment:{device:'',gateway:'',asset:'',schema:1} }),
+        assignment:{device:'',gateway:'',asset:'',schema:1}, remoteGateway:'', remoteTarget:'', remoteAction:'gateway.status',
+        remote:{gateway:null,inventory:[],commands:[],metrics:[]}, remoteExpiry:60, remoteSlot:0, firmwareVersion:'',
+        gatewaySettings:{metrics_interval_s:120,sound_startup:true,sound_button:true,sound_alerts:true},
+        sensorSettings:{interval:300,field:'',low:'',high:'',settings:[{id:'',value:''},{id:'',value:''}]} }),
+    computed:{
+        remoteTargets() {
+            return this.state.sensors.filter(sensor => sensor.gateway === this.remoteGateway &&
+                sensor.status === 'authorised' && sensor.generation > 0 &&
+                this.state.gateways.some(gateway => gateway.gateway === this.remoteGateway &&
+                    Array.isArray(gateway.registrations) && gateway.registrations.some(registration => registration.device === sensor.device && registration.generation === sensor.generation)))
+        },
+        remoteActions() {
+            if (this.remoteTarget) return [
+                ['sensor.information','Device information'], ['sensor.diagnostics','Diagnostics'],
+                ['sensor.measurement','Fresh measurement'], ['sensor.configuration','Read configuration'], ['sensor.configure','Apply configuration']
+            ]
+            return [['gateway.status','Status'], ['gateway.diagnostics','Diagnostics'], ['gateway.inventory','Inventory slot'],
+                ['gateway.configuration','Read configuration'], ['gateway.configure','Apply configuration'],
+                ['gateway.firmware','Firmware information'], ['gateway.restart','Restart Gateway']]
+        }
+    },
     methods:{
         async load() {
             const [state,devices] = await Promise.all([request('/sensors'),request('/devices')])
             this.state = state
             this.gateways = devices.filter(device => device.status === 'approved')
+            await this.loadRemote()
+        },
+        async selectRemoteGateway() {
+            this.remoteTarget = ''
+            this.remoteAction = 'gateway.status'
+            this.remote = { gateway: null, inventory: [], commands: [], metrics: [] }
+            this.firmwareVersion = ''
+            await this.act(async()=>{
+                await this.loadRemote()
+                this.firmwareVersion = this.remote.firmware_version || ''
+            })
+        },
+        async loadRemote() {
+            if (!this.remoteTargets.some(sensor => sensor.device === this.remoteTarget)) {
+                if (this.remoteTarget) this.remoteAction = 'gateway.status'
+                this.remoteTarget = ''
+            }
+            if (!this.remoteGateway) return
+            const gateway = this.remoteGateway
+            const data = await request('/remote-management/' + gateway)
+            if (this.remoteGateway === gateway) this.remote = data
+        },
+        async toggleRemote() {
+            await this.act(async()=>{ await request('/remote-management/config','PUT',{enabled:!this.state.remote_enabled}); await this.load() }, 'Remote management updated')
+        },
+        async assignFirmware() {
+            if (this.firmwareVersion && !window.confirm('Assign this OTA version to the selected Gateway?')) return
+            await this.act(async()=>{
+                await request('/remote-management/' + this.remoteGateway + '/firmware','PUT',
+                    { firmware_version: this.firmwareVersion || null })
+                await this.loadRemote()
+            }, 'Gateway firmware assignment updated')
+        },
+        async queueRemote() {
+            if (this.remoteAction === 'gateway.restart' && !window.confirm('Queue a controlled Gateway restart?')) return
+            await this.act(async()=>{
+                const input = { type: this.remoteAction, expires_utc: Math.floor(Date.now()/1000) + this.remoteExpiry * 60 }
+                if (this.remoteTarget) {
+                    const sensor = this.remoteTargets.find(item => item.device === this.remoteTarget)
+                    if (!sensor) throw new Error('Select an active sensor registration.')
+                    input.target = { device: sensor.device, generation: sensor.generation }
+                }
+                if (input.type === 'gateway.inventory') input.arguments = { slot: this.remoteSlot }
+                if (input.type === 'gateway.configure') input.arguments = { ...this.gatewaySettings }
+                if (input.type === 'sensor.configure') {
+                    const sensor = this.sensorSettings
+                    input.arguments = { interval_s: sensor.interval }
+                    if (sensor.field) input.arguments.threshold = { field: sensor.field, low: sensor.low, high: sensor.high }
+                    input.arguments.settings = sensor.settings.filter(setting => setting.id).sort((a,b)=>a.id-b.id)
+                }
+                await request('/remote-management/' + this.remoteGateway + '/commands','POST',input)
+                await this.loadRemote()
+            }, 'Command queued')
         },
         async enable() {
             await this.act(async()=>{ await request('/sensors/config','PUT',{enabled:!this.state.enabled}); await this.load() }, 'Sensor service updated')

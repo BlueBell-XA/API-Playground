@@ -22,6 +22,8 @@ receives an individual access token once an administrator approves it. See
 
 The optional **Smarta Sensors** page registers unique factory keys, assigns sensors to approved Gateways, verifies V2 commissioning proofs and stores acknowledged telemetry. Enable it explicitly after upgrading; the existing mock endpoint behaviour remains the default. Read the [sensor workflow and API contract](docs/sensor-commissioning.md) before commissioning hardware.
 
+The same dashboard supports opt-in [remote management](docs/remote-management.md) for compatible Gateways and sensors.
+
 ## Deploy with Docker Compose
 
 Requires Docker Engine with the Compose plugin. The public image is
@@ -46,7 +48,7 @@ Compose-compatible NAS management interface.
 name: api-playground
 services:
   app:
-    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.2.1}
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.3.0}
     init: true
     restart: unless-stopped
     read_only: true
@@ -82,7 +84,7 @@ services:
       - playground-data:/data
     networks: [origin, control]
   ingress:
-    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.2.1}
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.3.0}
     command: ["node", "src/ingress.js"]
     init: true
     restart: unless-stopped

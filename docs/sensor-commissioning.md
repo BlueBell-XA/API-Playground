@@ -11,7 +11,9 @@ No Gateway firmware change is required.
 2. Open **Smarta Sensors** and enable the sensor service. While enabled,
    `/api/heartbeat` and `/api/telemetry` are handled by this service instead of
    configurable endpoint rules. Those rules remain saved. Built-in responses
-   request a 30-second heartbeat and do not issue OTA commands/desired state.
+   request a 30-second heartbeat. Use **Gateway OTA version** for the selected
+   Gateway to offer a firmware release on this heartbeat. The metadata, chunk
+   and status endpoints continue to use their existing rules.
 3. Import the sensor's private `portal-registration.json`. Its candidate key is
    retained on first reservation. Importing a different candidate for an exact
    existing manufacturing tuple does not rotate the key: the console reports
