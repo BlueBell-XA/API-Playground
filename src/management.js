@@ -104,6 +104,12 @@ function management(app, store, dispatcher, config, version) {
     // Uses the same Basic authentication and same-origin mutation checks as
     // the rest of /manage. Registry views deliberately omit factory/session keys.
     route('get', '/sensors', () => dispatcher.sensors.view());
+    route('put', '/remote-management/config', async req => dispatcher.sensors.remote.setEnabled((await json(req)).enabled));
+    route('get', '/remote-management/:gateway', req => dispatcher.sensors.remote.view(req.params.gateway));
+    route('put', '/remote-management/:gateway/firmware', async req =>
+        dispatcher.sensors.remote.setFirmware(req.params.gateway, (await json(req)).firmware_version));
+    route('post', '/remote-management/:gateway/commands', async req =>
+        dispatcher.sensors.remote.enqueue(req.params.gateway, await json(req)));
     route('put', '/sensors/config', async req => dispatcher.sensors.setEnabled((await json(req)).enabled));
     route('put', '/factory/sensors/:device', async req => dispatcher.sensors.reserve(req.params.device, await json(req)));
     route('put', '/factory/sensors/:device/completion', async req => dispatcher.sensors.complete(req.params.device, await json(req)));

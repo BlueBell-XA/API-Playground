@@ -202,3 +202,46 @@ test('provisions, approves, revokes and filters a polling device through the Dev
     }
     expect(errors).toEqual([]);
 });
+
+test('queues and displays an authenticated Gateway configuration on the Sensors dashboard', async ({ page, request }) => {
+    const device = syntheticDevice();
+    const name = 'Management bench ' + randomUUID().slice(0, 6);
+    const headers = { 'x-playground-action': '1' };
+    expect((await request.post('/manage/devices', { headers,
+        data: { provisioning: device.id, name, approve: true } })).ok()).toBeTruthy();
+    await page.goto('/dashboard/sensors');
+    await page.getByRole('button', { name: 'Enable sensor service', exact: true }).click();
+    await page.getByRole('button', { name: 'Enable remote management', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Disable remote management', exact: true })).toBeVisible();
+    const token = await device.login(request);
+    const post = (route, data) => request.post(api + '/api/' + route, { data, headers: { authorization: 'Bearer ' + token } });
+    const status = { version: 1, storage_ready: true, accepted_through: '0000000000000000',
+        requested_version: 0, applied_version: 0, config_error: 'none' };
+    const heartbeat = data => post('heartbeat', { management: { ...status, ...data } });
+    expect((await (await heartbeat()).json()).management.result_upload).toBe(true);
+    await page.getByRole('combobox', { name: 'Management Gateway', exact: true }).selectOption(device.id);
+    await page.getByRole('combobox', { name: 'Command', exact: true }).selectOption('gateway.configure');
+    await page.getByLabel('Operational telemetry interval (s)', { exact: true }).fill('90');
+    await page.getByLabel('Startup sound', { exact: true }).uncheck();
+    await page.getByRole('button', { name: 'Queue command', exact: true }).click();
+    await expect(page.getByText('Command queued', { exact: true })).toBeVisible();
+    const [command] = (await (await heartbeat()).json()).commands;
+    expect(command.type).toBe('gateway.configure');
+    expect(command.parameters.arguments.metrics_interval_s).toBe(90);
+    expect(command.parameters.arguments.sound_startup).toBe(false);
+    const completed = { id: command.id, state: 'completed', error: 'none', attempts: 1, phases: 22,
+        result: { requested_version: 1, applied_version: 1 } };
+    const result = await (await post('command-results', { version: 1, command_results: [completed] })).json();
+    expect(result.receipts).toEqual([{ id: command.id, state: 'completed' }]);
+    expect((await heartbeat({ accepted_through: command.id, requested_version: 1, applied_version: 1 })).ok()).toBeTruthy();
+    await expect(page.getByText('Gateway configuration · requested 1 · confirmed 1', { exact: true })).toBeVisible();
+    await expect(page.getByText(/gateway.configure · Gateway · completed/)).toBeVisible();
+    await page.getByLabel('Gateway OTA version', { exact: true }).fill('2.3.4');
+    page.once('dialog', dialog => dialog.accept());
+    await page.getByRole('button', { name: 'Assign Gateway firmware', exact: true }).click();
+    await expect(page.getByText('Assigned Gateway OTA version 2.3.4', { exact: true })).toBeVisible();
+    const otaReply = await heartbeat({ accepted_through: command.id, requested_version: 1, applied_version: 1 });
+    expect((await otaReply.json()).desired_state).toEqual({ firmware_version: '2.3.4' });
+    expect((await request.put('/manage/remote-management/config', { headers, data: { enabled: false } })).ok()).toBeTruthy();
+    expect((await request.put('/manage/sensors/config', { headers, data: { enabled: false } })).ok()).toBeTruthy();
+});

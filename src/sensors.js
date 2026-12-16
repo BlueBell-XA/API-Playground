@@ -7,6 +7,7 @@ const { chmodSync } = require('node:fs');
 const { join } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { HttpError, body, parseJSON, sendJSON } = require('./http-utils');
+const { install, createRemoteManagement } = require('./remote-management');
 const hex = (value, bytes) => typeof value === 'string' && new RegExp('^[0-9a-f]{' + bytes * 2 + '}$').test(value);
 const nonzero = value => /[1-9a-f]/.test(value);
 const deviceId = value => hex(value, 6) && nonzero(value) && !(parseInt(value.slice(0, 2), 16) & 1);
@@ -68,8 +69,7 @@ function createSensorService(store, config) {
         CREATE TABLE IF NOT EXISTS operations (sequence INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, gateway TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS registrations (device TEXT, generation INTEGER, gateway TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(device,generation));
         CREATE TABLE IF NOT EXISTS readings (device TEXT, generation INTEGER, counter TEXT, gateway TEXT NOT NULL, data TEXT NOT NULL, received TEXT NOT NULL, PRIMARY KEY(device,generation,counter));
-        CREATE TABLE IF NOT EXISTS gateway_state (gateway TEXT PRIMARY KEY, data TEXT NOT NULL);
-        PRAGMA user_version=1;`);
+        CREATE TABLE IF NOT EXISTS gateway_state (gateway TEXT PRIMARY KEY, data TEXT NOT NULL);`);
     const get = (sql, ...args) => db.prepare(sql).get(...args);
     const all = (sql, ...args) => db.prepare(sql).all(...args);
     const run = (sql, ...args) => db.prepare(sql).run(...args);
@@ -78,7 +78,11 @@ function createSensorService(store, config) {
         try { const result = operation(); db.exec('COMMIT'); return result; }
         catch (error) { db.exec('ROLLBACK'); throw error; }
     }
+    // Management only adds tables. Keep the existing sensor schema readable
+    // if the previous portal image is restored with the same database.
+    transaction(() => { install(db); db.exec('PRAGMA user_version=1'); });
     const factory = id => decode(get('SELECT data FROM factory WHERE device=?', id));
+    const remote = createRemoteManagement({ get, all, run, factory, approved: id => store.device(id)?.status === 'approved' });
     const saveFactory = item => run('UPDATE factory SET data=? WHERE device=?', JSON.stringify(item), item.device);
     const enabled = () => Boolean(get('SELECT enabled FROM sensor_settings WHERE id=1').enabled);
     function enqueue(gateway, value) {
@@ -205,7 +209,7 @@ function createSensorService(store, config) {
         }
         return { reply: { ...reply, message: attempt.grant }, operation: attempt.operation };
     }
-    function heartbeat(gateway, input) {
+    function heartbeat(gateway, input, envelope = {}) {
         check(hex(gateway, 32) && store.device(gateway)?.status === 'approved', 'Gateway is not authorised', 403);
         check(input && input.version === 1, 'Unsupported sensor sync version');
         return transaction(() => {
@@ -238,10 +242,16 @@ function createSensorService(store, config) {
                     if (paired.operation) sync.operation = paired.operation;
                 }
             }
-            return { received: true, heartbeat_interval_seconds: 30, sensor_sync: sync };
+            const base = { received: true, heartbeat_interval_seconds: 30, sensor_sync: sync };
+            const extension = remote.heartbeat(gateway, envelope);
+            const response = { ...base, ...extension };
+            // Keep commissioning grants and result receipts ahead of the command queue.
+            while (extension.commands?.length && Buffer.byteLength(JSON.stringify(response)) > 4096) extension.commands.pop();
+            return Buffer.byteLength(JSON.stringify(response)) <= 4096 ? response : base;
         });
     }
     function telemetry(gateway, input) {
+        if (input && Object.hasOwn(input, 'gateway')) return transaction(() => remote.telemetry(gateway, input));
         check(input && input.version === 1 && counter(input.data_loss_total, true) && Array.isArray(input.records) && input.records.length > 0 && input.records.length <= 2, 'Invalid telemetry envelope');
         return transaction(() => {
             check(store.device(gateway)?.status === 'approved', 'Gateway is not authorised', 403);
@@ -278,7 +288,7 @@ function createSensorService(store, config) {
     }
     function publicFactory(item) { const { factory_key, ...visible } = item; return visible; }
     function view() {
-        return { enabled: enabled(), sensors: all('SELECT data FROM factory ORDER BY serial').map(decode).map(publicFactory),
+        return { enabled: enabled(), remote_enabled: remote.enabled(), sensors: all('SELECT data FROM factory ORDER BY serial').map(decode).map(publicFactory),
             schemas: all('SELECT data FROM schemas ORDER BY product,version').map(decode),
             operations: all('SELECT id,gateway,state,data FROM operations ORDER BY sequence DESC LIMIT 100').map(row => {
                 const operation = JSON.parse(row.data); return { id: row.id, gateway: row.gateway, state: row.state, type: operation.type, device: operation.device ?? null };
@@ -287,14 +297,15 @@ function createSensorService(store, config) {
                 return { ...JSON.parse(row.data), received: row.received, gateway: row.gateway };
             }) };
     }
-    const handles = path => path.split('/')[2]?.toLowerCase() === 'factory' || (enabled() && ['/api/heartbeat','/api/telemetry'].includes(path));
+    const handles = path => path.toLowerCase() === '/api/command-results' ||
+        path.split('/')[2]?.toLowerCase() === 'factory' || (enabled() && ['/api/heartbeat','/api/telemetry'].includes(path));
     const requestLimit = Math.min(config.requestBytes ?? 65536, 65536);
     async function handle(req, res, target, credentials) {
         try {
             check(enabled(), 'Enable Smarta sensor commissioning in the admin console first', 409);
             const manufacturing = /^\/api\/factory\/sensors\/([0-9a-f]{12})(\/completion)?$/.exec(target.path);
             if (manufacturing) check(credentials.key, 'Factory API requires the deployment API key', 403);
-            else check(credentials.device && ['/api/heartbeat','/api/telemetry'].includes(target.path), 'An authenticated Gateway token is required', 403);
+            else check(credentials.device && ['/api/heartbeat','/api/telemetry','/api/command-results'].includes(target.path), 'An authenticated Gateway token is required', 403);
             check(req.method === (manufacturing ? 'PUT' : 'POST'), 'Method not allowed', 405);
             check(/^application\/json(?:;|$)/i.test(req.headers['content-type'] || ''), 'Expected application/json', 415);
             check(!(Number(req.headers['content-length']) > requestLimit), 'Request too large', 413);
@@ -304,7 +315,8 @@ function createSensorService(store, config) {
             let result;
             if (manufacturing) result = manufacturing[2] ? complete(manufacturing[1], input) : reserve(manufacturing[1], input);
             else if (target.path === '/api/telemetry') result = telemetry(credentials.device.id, input);
-            else result = heartbeat(credentials.device.id, input.sensor_sync ?? { version: 1 });
+            else if (target.path === '/api/command-results') result = transaction(() => remote.results(credentials.device.id, input));
+            else result = heartbeat(credentials.device.id, input.sensor_sync ?? { version: 1 }, input);
             sendJSON(res, 200, result);
         } catch (error) {
             // Never include raw request/response data or native database errors.
@@ -313,6 +325,9 @@ function createSensorService(store, config) {
         }
     }
     return { reserve, complete, putSchema, assign, revoke, heartbeat, telemetry, view, enabled, handles, handle,
+        remote: { view: remote.view, setEnabled: remote.setEnabled, setFirmware: remote.setFirmware,
+            enqueue: (gateway, input) => transaction(() => remote.enqueue(gateway, input)),
+            results: (gateway, input) => transaction(() => remote.results(gateway, input)) },
         setEnabled: value => { check(typeof value === 'boolean', 'Enabled must be Boolean'); run('UPDATE sensor_settings SET enabled=? WHERE id=1', Number(value)); return { enabled: value }; },
         close: () => db.close() };
 }

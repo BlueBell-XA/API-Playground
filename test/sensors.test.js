@@ -162,6 +162,17 @@ test('HTTP admission requires the correct credentials and excludes sensor secret
     const heartbeat = await request('/api/heartbeat', 'POST', {}, 'Bearer ' + token);
     assert.equal(heartbeat.status, 200);
     assert.equal((await heartbeat.json()).received, true);
+    const upload = { version: 1, command_results: [] };
+    assert.equal((await request('/api/command-results', 'POST', upload, 'Bearer ' + apiKey)).status, 403);
+    assert.equal((await request('/api/command-results', 'POST', upload, 'Bearer ' + token)).status, 409);
+    dispatcher.sensors.remote.setEnabled(true);
+    const handshake = await request('/api/heartbeat', 'POST', managementEnvelope(), 'Bearer ' + token);
+    assert.equal((await handshake.json()).management.result_upload, true);
+    const { id } = dispatcher.sensors.remote.enqueue(gateway, { type: 'gateway.status' });
+    upload.command_results.push(commandResult(id, 'completed', { ppp: true }));
+    const result = await request('/api/command-results', 'POST', upload, 'Bearer ' + token);
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { version: 1, receipts: [{ id, state: 'completed' }] });
     assert.equal(store.history({}).length, 0);
     // A configured anonymous rule cannot intercept this reserved namespace.
     const fallback = store.endpoints().find(item => item.path === '/api/heartbeat');
@@ -212,4 +223,277 @@ test('telemetry validates attribution and counters; exact durable receipts are i
         // Historical queued records keep their original authorised attribution.
         assert.deepEqual(f.service.telemetry(gateway, upload), expected);
     }
+});
+
+const managementEnvelope = (through = '0000000000000000', extra = {}) => ({
+    management: { version: 1, storage_ready: true, accepted_through: through,
+        requested_version: 0, applied_version: 0, config_error: 'none', ...extra }
+});
+const commandResult = (id, state, result = null) => ({
+    id, state, result, attempts: 1, phases: state === 'completed' ? 22 : 6, error: 'none'
+});
+
+test('management opt-in and durable per-Gateway command ordering respect the advertised watermark', t => {
+    const f = fixture(t);
+    f.service.setEnabled(true);
+    const beat = envelope => f.service.heartbeat(gateway, { version: 1 }, envelope);
+    assert.equal(beat(managementEnvelope()).management, undefined);
+    f.service.remote.setEnabled(true);
+    assert.deepEqual(beat(managementEnvelope()).management, { version: 1, result_upload: true, receipts: [] });
+    const high = '2000000000000000';
+    beat(managementEnvelope(high));
+    const first = f.service.remote.enqueue(gateway, { type: 'gateway.status' });
+    const second = f.service.remote.enqueue(gateway, { type: 'gateway.inventory', arguments: { slot: 15 } });
+    assert.equal(first.id, '2000000000000001');
+    assert.equal(second.id, '2000000000000002');
+    assert.throws(() => f.service.remote.enqueue(gateway, { type: 'gateway.inventory', arguments: { slot: 16 } }), /slot/);
+    assert.throws(() => f.service.remote.enqueue(gateway, { type: 'gateway.restart', expires_utc: 1 }), /expiry/);
+    assert.deepEqual(beat(managementEnvelope(high, { storage_ready: false })).commands, []);
+    assert.deepEqual(beat(managementEnvelope(high)).commands.map(command => command.id), [first.id, second.id]);
+    beat({ ...managementEnvelope(first.id), command_results: [commandResult(first.id, 'dispatched')] });
+    f.restart();
+    assert.deepEqual(beat(managementEnvelope(high)).commands.map(command => command.id), [second.id]);
+    assert.equal(f.service.remote.view(gateway).commands.find(command => command.id === first.id).state, 'dispatched');
+    assert.equal(f.service.remote.enqueue(gateway, { type: 'gateway.diagnostics' }).id, '2000000000000003');
+    assert.throws(() => f.service.remote.enqueue(other, { type: 'gateway.status' }), /advertised/);
+});
+
+test('commands retain their original deadlines across a portal restart and Gateway outage', t => {
+    let utc = 1797408000;
+    t.mock.method(Date, 'now', () => utc * 1000);
+    const f = fixture(t);
+    f.service.setEnabled(true);
+    f.service.remote.setEnabled(true);
+    const beat = (envelope = managementEnvelope()) => f.service.heartbeat(gateway, { version: 1 }, envelope);
+    beat();
+
+    const expires = utc + 60;
+    const expired = f.service.remote.enqueue(gateway, { type: 'gateway.restart', expires_utc: expires });
+    const next = f.service.remote.enqueue(gateway, { type: 'gateway.status' });
+    const originalOffer = beat().commands;
+    assert.deepEqual(originalOffer.map(command => command.id), [expired.id, next.id]);
+
+    utc = expires + 1;
+    f.restart();
+    assert.deepEqual(beat().commands, originalOffer);
+    assert.equal(f.service.remote.view(gateway).commands.find(command => command.id === expired.id).state, 'queued');
+
+    // The portal waits for the Gateway to confirm expiry and never rewrites a deadline on retry.
+    const report = { id: expired.id, state: 'expired', result: null, attempts: 0, phases: 66, error: 'expired' };
+    const upload = { version: 1, command_results: [report] };
+    const receipt = { version: 1, receipts: [{ id: expired.id, state: 'expired' }] };
+    assert.deepEqual(f.service.remote.results(gateway, upload), receipt);
+    assert.deepEqual(beat(managementEnvelope(expired.id)).commands.map(command => command.id), [next.id]);
+    f.restart();
+    assert.deepEqual(f.service.remote.results(gateway, upload), receipt);
+    assert.equal(f.service.remote.view(gateway).commands.find(command => command.id === expired.id).state, 'expired');
+});
+
+test('terminal results have exact durable receipts and conflicting or foreign results do not overwrite them', t => {
+    const f = fixture(t);
+    f.service.setEnabled(true);
+    f.service.remote.setEnabled(true);
+    f.service.heartbeat(gateway, { version: 1 }, managementEnvelope());
+    f.service.heartbeat(other, { version: 1 }, managementEnvelope());
+    const { id } = f.service.remote.enqueue(gateway, { type: 'gateway.status' });
+    const report = commandResult(id, 'completed', { ppp: true, faults: 0 });
+    const envelope = { version: 1, command_results: [report] };
+    const exact = { version: 1, receipts: [{ id, state: 'completed' }] };
+    assert.deepEqual(f.service.remote.results(other, envelope).receipts, []);
+    assert.deepEqual(f.service.remote.results(gateway, envelope), exact);
+    f.restart();
+    assert.deepEqual(f.service.remote.results(gateway,
+        { version: 1, command_results: [{ ...report, result: { faults: 0, ppp: true } }] }), exact);
+    assert.deepEqual(f.service.remote.results(gateway,
+        { version: 1, command_results: [{ ...report, result: { ppp: false, faults: 0 } }] }).receipts, []);
+    assert.deepEqual(f.service.heartbeat(gateway, { version: 1 },
+        { ...managementEnvelope(id), command_results: [report] }).management.receipts, exact.receipts);
+    assert.throws(() => f.service.remote.results(gateway, { version: 1, command_results: [report, report] }), /Invalid/);
+    assert.equal(f.service.remote.view(gateway).commands[0].report.result.ppp, true);
+});
+
+test('a rejected result batch rolls back earlier results before the Gateway retries', t => {
+    const f = fixture(t);
+    f.service.setEnabled(true);
+    f.service.remote.setEnabled(true);
+    f.service.heartbeat(gateway, { version: 1 }, managementEnvelope());
+    const first = f.service.remote.enqueue(gateway, { type: 'gateway.status' }).id;
+    const second = f.service.remote.enqueue(gateway, { type: 'gateway.firmware' }).id;
+    f.service.heartbeat(gateway, { version: 1 }, managementEnvelope(second));
+
+    const firstReport = commandResult(first, 'completed', { ppp: true });
+    const secondReport = commandResult(second, 'completed', { version: '1.2.3' });
+    const upload = reports => f.service.remote.results(gateway, { version: 1, command_results: reports });
+    assert.throws(() => upload([firstReport, { ...secondReport, result: 'invalid' }]), /result data/);
+    f.restart();
+    assert.deepEqual(f.service.remote.view(gateway).commands.map(({ id, state, report }) => ({ id, state, report })),
+        [second, first].map(id => ({ id, state: 'queued', report: null })));
+
+    const receipt = { version: 1, receipts: [first, second].map(id => ({ id, state: 'completed' })) };
+    assert.deepEqual(upload([firstReport, secondReport]), receipt);
+    f.restart();
+    assert.deepEqual(upload([firstReport, secondReport]), receipt);
+});
+
+test('sensor configuration targets an authorised credential generation and retains requested and confirmed versions', t => {
+    const f = fixture(t); prepare(f.service);
+    f.service.remote.setEnabled(true);
+    const initial = f.service.heartbeat(gateway, { version: 1 }, managementEnvelope());
+    ack(f.service, initial.sensor_sync.operation);
+    const challenge = f.service.heartbeat(gateway, pairing(hello)).sensor_sync.pairing.message;
+    const registration = f.service.heartbeat(gateway, pairing(prove(challenge).message)).sensor_sync.operation;
+    const target = { device, generation: registration.generation };
+    const input = { type: 'sensor.configure', target, arguments: {
+        interval_s: 300, threshold: { field: 2, low: 100, high: 500 }, settings: [{ id: 1, value: 4 }]
+    } };
+    assert.throws(() => f.service.remote.enqueue(gateway,
+        { ...input, target: { ...target, generation: registration.generation + 1 } }), /active/);
+    const command = f.service.remote.enqueue(gateway, input);
+    assert.equal(command.parameters.arguments.version, 1);
+    assert.equal(f.service.remote.enqueue(gateway, { ...input, version: 1 }).parameters.arguments.version, 1);
+    assert.throws(() => f.service.remote.enqueue(gateway,
+        { ...input, version: 1, arguments: { interval_s: 999 } }), /different settings/);
+    for (let index = 0; index < 100; index++) {
+        f.service.remote.enqueue(gateway, { type: 'gateway.status' });
+    }
+    const pending = f.service.remote.view(gateway);
+    assert.ok(!pending.commands.some(entry => entry.id === command.id));
+    assert.deepEqual(pending.inventory, [{ ...target, requested: 1, applied: 0, interval: null }]);
+
+    const inventory = { ...target, management_requested_version: 1,
+        management_applied_version: 1, management_applied_interval_s: 300 };
+    f.service.heartbeat(gateway, { version: 1 }, { ...managementEnvelope(command.id), sensor_sync: { inventory } });
+    assert.deepEqual(f.service.remote.view(gateway).inventory[0],
+        { ...target, requested: 1, applied: 1, interval: 300 });
+    f.service.revoke(device);
+    assert.deepEqual(f.service.remote.view(gateway).inventory, []);
+    assert.throws(() => f.service.remote.enqueue(gateway, input), /active/);
+});
+
+test('Gateway telemetry is scoped and idempotent with exact receipts across a restart', t => {
+    const f = fixture(t);
+    f.service.setEnabled(true);
+    f.service.remote.setEnabled(true);
+    const sample = { id: '1234567890abcdef-00000001', observed_utc: null, clock_source: 0, uptime_s: 120,
+        faults: 0, ppp: true, radio: true, signal_dbm: -70, external_power: null, sensors: 1, recent: 1,
+        radio_errors: 0, pending: null, lost: null, operational_lost: 0, heap_free: 37000, heap_min: 32000,
+        internal_heap_min: 32000, internal_largest: 17000, cell_stack_min: 5700, lora_stack_min: 8800, ui_stack_min: 3500 };
+    const input = { version: 1, records: [], data_loss_total: null, gateway: sample };
+    const exact = { gateway_receipt: sample.id };
+    assert.deepEqual(f.service.telemetry(gateway, input), exact);
+    f.restart();
+    assert.deepEqual(f.service.telemetry(gateway, input), exact);
+    assert.deepEqual(f.service.telemetry(other, { ...input, gateway: { ...sample, ppp: false } }), exact);
+    assert.throws(() => f.service.telemetry(gateway, { ...input, gateway: { ...sample, ppp: false } }), /conflict/);
+    assert.throws(() => f.service.telemetry(gateway, { ...input, data_loss_total: '0' }), /Invalid/);
+    assert.equal(f.service.remote.view(gateway).metrics.length, 1);
+    assert.equal(f.service.remote.view(gateway).metrics[0].ppp, true);
+});
+
+test('the native Gateway exchanges durable management results and operational telemetry with API Playground',
+    { skip: !process.env.SMARTA_PORTAL_WIRE_RUNNER, timeout: 90000 }, async t => {
+    const { spawn } = require('node:child_process');
+    const { once } = require('node:events');
+    const { createInterface } = require('node:readline');
+    const f = fixture(t);
+    const service = f.service;
+    service.setEnabled(true);
+    service.remote.setEnabled(true);
+    service.putSchema(schema);
+    service.heartbeat(gateway, { version: 1 }, managementEnvelope());
+
+    const targets = ['020203040501', '020203040502'].map((identity, index) => {
+        const registration = { ...factory, device: identity, serial: 'NATIVE-' + index };
+        service.reserve(identity, registration);
+        service.complete(identity, registration);
+        service.assign(identity, { gateway, asset: registration.serial, schema: 1 });
+        let operation = service.heartbeat(gateway, { version: 1 }).sensor_sync.operation;
+        while (operation) operation = ack(service, operation).sensor_sync.operation;
+        const request = Buffer.concat([Buffer.from([0x2e,1]), Buffer.from(identity,'hex'), Buffer.alloc(16, 2 + index)]);
+        const { message } = service.heartbeat(gateway, pairing(request.toString('hex'))).sensor_sync.pairing;
+        const result = service.heartbeat(gateway, pairing(prove(message).message)).sensor_sync.operation;
+        ack(service, result);
+        return { device: identity, generation: result.generation };
+    });
+    service.remote.enqueue(gateway, { type: 'gateway.status' });
+    const radar = process.env.SMARTA_PORTAL_RADAR_WIRE === '1';
+    if (radar) {
+        service.remote.enqueue(gateway, { type: 'sensor.configure', target: targets[0], arguments: { interval_s: 120 } });
+        service.remote.enqueue(gateway, { type: 'sensor.measurement', target: targets[1] });
+    } else for (const target of targets) service.remote.enqueue(gateway, { type: 'sensor.information', target });
+
+    const [program, ...args] = JSON.parse(process.env.SMARTA_PORTAL_WIRE_RUNNER);
+    const gatewayProcess = spawn(program, [...args, radar ? 'portal-radar-wire' : 'portal-wire'],
+        { stdio: ['pipe', 'pipe', 'inherit'] });
+    const exited = once(gatewayProcess, 'exit');
+    t.after(() => { if (gatewayProcess.exitCode === null) gatewayProcess.kill(); });
+    const lines = createInterface({ input: gatewayProcess.stdout });
+    const seen = new Set();
+    const exchanges = [];
+    let finished = false;
+    const first = key => { const known = seen.has(key); seen.add(key); return !known; };
+    for await (const line of lines) {
+        const { route, body, done } = JSON.parse(line);
+        if (done) { finished = true; break; }
+        exchanges.push(route);
+        let reply;
+        switch (route) {
+        case 'heartbeat':
+            reply = service.heartbeat(gateway, { version: 1 }, body);
+            if (exchanges.length === 1) {
+                // The existing native harness also exercises optional desired state.
+                // Explicit configuration authoring is covered by the browser test.
+                reply.desired_state = { config_version: 7, configuration: { metrics_interval_s: 60,
+                    sound_startup: false, sound_button: true, sound_alerts: true } };
+            }
+            if (exchanges.length >= 11) {
+                reply.management.result_upload = false;
+                reply.management.receipts = reply.management.receipts.filter(receipt => !first('result:' + receipt.id));
+            } else {
+                // Exercise an exact dedicated-upload retry after the Gateway reboots.
+                reply.management.receipts = [];
+            }
+            break;
+        case 'command-results':
+            reply = service.remote.results(gateway, body);
+            reply.receipts = reply.receipts.filter(receipt => !first('result:' + receipt.id));
+            break;
+        case 'telemetry':
+            reply = service.telemetry(gateway, body);
+            if (first('telemetry:' + reply.gateway_receipt)) reply = { received: true };
+            break;
+        default: assert.fail('Unexpected Gateway route ' + route);
+        }
+        gatewayProcess.stdin.write(JSON.stringify(reply) + '\n');
+    }
+    assert.deepEqual(await exited, [0, null]);
+    assert.equal(finished, true);
+    assert.deepEqual(exchanges, ['heartbeat', 'command-results', 'heartbeat', 'command-results', 'command-results',
+        'command-results', 'telemetry', 'telemetry', 'telemetry', 'telemetry', 'heartbeat', 'heartbeat', 'heartbeat']);
+    f.restart();
+    const state = f.service.remote.view(gateway);
+    assert.deepEqual(state.commands.map(command => command.state), ['completed', 'completed', 'completed']);
+    if (radar) {
+        assert.equal(state.commands[1].report.result, '00000001');
+        assert.match(state.commands[0].report.result, /^0001053c[0-9a-f]{20}$/);
+    } else assert.deepEqual(state.commands.slice(0, 2).map(command => command.report.result), ['2a', '2a']);
+    assert.equal(state.gateway.applied, 7);
+    assert.deepEqual(state.metrics.map(sample => sample.lost), [null, '4']);
+});
+
+test('commissioning heartbeats preserve targeted Gateway OTA offers independently of management negotiation', t => {
+    const f = fixture(t);
+    f.service.setEnabled(true);
+    assert.throws(() => f.service.remote.setFirmware(gateway, '1.2.3-dev'), /stable/);
+    assert.throws(() => f.service.remote.setFirmware('f'.repeat(64), '1.2.3'), /authorised/);
+    f.service.remote.setFirmware(gateway, '1.2.3');
+    f.restart();
+    assert.deepEqual(f.service.heartbeat(gateway, { version: 1 }).desired_state, { firmware_version: '1.2.3' });
+    assert.equal(f.service.heartbeat(other, { version: 1 }).desired_state, undefined);
+    f.service.remote.setEnabled(true);
+    const reply = f.service.heartbeat(gateway, { version: 1 }, managementEnvelope());
+    assert.equal(reply.management.version, 1);
+    assert.equal(reply.desired_state.firmware_version, '1.2.3');
+    f.service.remote.setFirmware(gateway, null);
+    assert.equal(f.service.heartbeat(gateway, { version: 1 }, managementEnvelope()).desired_state, undefined);
 });
