@@ -78,12 +78,18 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     assert.deepEqual(response.bytes, image.subarray(16384));
     await assert.rejects(service.sendChunk(gateway, query(id, 2), sink), { status: 416 });
 
-    const report = { id, sequence: 2, stage: 'confirmed', bytes: image.length, running_version: '0.3.0' };
+    const report = { id, sequence: 3, stage: 'confirmed', bytes: image.length, running_version: '0.3.0' };
     assert.equal(heartbeat(report).receipt, undefined);
+    const timeout = { id, sequence: 2, stage: 'failed', bytes: image.length, reason: 'confirmation_timeout' };
+    assert.equal(heartbeat({ ...timeout, sequence: 1 }).receipt, undefined);
     assert.deepEqual(heartbeat({ id, sequence: 1, stage: 'verified', bytes: image.length }).receipt, { id, sequence: 1 });
+    assert.deepEqual(heartbeat(timeout).receipt, { id, sequence: 2 });
+    assert.deepEqual(heartbeat(timeout).receipt, { id, sequence: 2 });
+    assert.equal(heartbeat(report).receipt, undefined);
     report.running_version = '0.3.1';
-    assert.deepEqual(heartbeat(report).receipt, { id, sequence: 2 });
-    assert.deepEqual(heartbeat(report).receipt, { id, sequence: 2 });
+    assert.equal(heartbeat(report, otherGateway).receipt, undefined);
+    assert.deepEqual(heartbeat(report).receipt, { id, sequence: 3 });
+    assert.deepEqual(heartbeat(report).receipt, { id, sequence: 3 });
     assert.equal(heartbeat({ ...report, stage: 'failed' }).receipt, undefined);
     assert.deepEqual(heartbeat().assignments, []);
     assert.equal(service.assign(gateway, input).stage, 'confirmed');

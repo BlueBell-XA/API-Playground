@@ -144,15 +144,21 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
         const report = input.report;
         if (identifier(report?.id, 32) && integer(report.sequence, 1, 0xffffffff) && stages.includes(report.stage) &&
             report.stage !== 'queued' && integer(report.bytes, 0, maxImageSize) &&
-            (report.running_version == null || version(report.running_version))) {
+            (report.running_version == null || version(report.running_version)) &&
+            (report.reason === undefined || (report.stage === 'failed' && report.reason === 'confirmation_timeout'))) {
             const job = assignmentFor(report.id);
             if (job?.gateway === gateway) {
                 const release = releaseFor(job.release);
-                const encoded = JSON.stringify({ stage: report.stage, bytes: report.bytes, running_version: report.running_version ?? null });
+                const encoded = JSON.stringify({ stage: report.stage, bytes: report.bytes,
+                    running_version: report.running_version ?? null, reason: report.reason });
+                const lateResult = job.stage === 'failed' &&
+                    JSON.parse(job.report)?.reason === 'confirmation_timeout' &&
+                    ['confirmed', 'rolled_back', 'failed'].includes(report.stage) && report.reason === undefined;
                 if (job.sequence === report.sequence && job.report === encoded) receipt = { id: job.id, sequence: job.sequence };
-                else if (active(job.stage) && report.sequence === job.sequence + 1 && report.bytes <= release.size &&
+                else if ((active(job.stage) || lateResult) && report.sequence === job.sequence + 1 && report.bytes <= release.size &&
+                    (report.reason === undefined || (['verified', 'installing'].includes(job.stage) && report.bytes === release.size)) &&
                     (!['installing', 'confirmed', 'rolled_back'].includes(report.stage) ||
-                        ['verified', 'installing'].includes(job.stage)) &&
+                        ['verified', 'installing'].includes(job.stage) || lateResult) &&
                     (report.stage !== 'confirmed' || (report.running_version === release.version && report.bytes === release.size)) &&
                     (report.stage !== 'rolled_back' || report.running_version === job.source)) {
                     run('UPDATE fuota_assignments SET stage=?,sequence=?,report=? WHERE id=?',

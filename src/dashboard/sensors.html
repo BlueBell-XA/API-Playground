@@ -109,7 +109,7 @@
           <button :disabled="busy || !state.enabled">Queue sensor update</button>
         </form>
         <article v-for="job in sensorFirmwareJobs" :key="job.id">
-          <p>{{ job.device }} · {{ job.stage }} · running {{ job.report?.running_version || job.observed_version || job.source }} · target {{ job.version }}</p>
+          <p>{{ job.device }} · {{ job.report?.reason === 'confirmation_timeout' ? 'Confirmation timed out' : job.stage }} · running {{ job.report?.running_version || job.observed_version || job.source }} · target {{ job.version }}</p>
           <progress :value="job.progress_bytes ?? job.report?.bytes ?? 0" :max="job.size" :aria-label="'Image bytes for ' + job.device"></progress>
           <button v-if="!job.cancelled && !['confirmed','failed','rolled_back','cancelled'].includes(job.stage)"
             :disabled="busy" @click="cancelSensorFirmware(job)">Cancel update</button>
