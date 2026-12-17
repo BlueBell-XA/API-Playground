@@ -99,7 +99,9 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     await service.sendChunk(gateway, query(retry.id, 0), sink);
     assert.equal(response.bytes[0], image[0] ^ 1);
     assert.deepEqual(response.bytes.subarray(1), image.subarray(1, 16384));
+    const inFlight = service.sendChunk(gateway, query(retry.id, 1), sink);
     service.cancel(gateway, retry.id);
+    await assert.rejects(inFlight, { status: 410 });
     assert.equal(heartbeat().assignments[0].cancelled, true);
     await assert.rejects(service.sendChunk(otherGateway, query(retry.id, 0), sink), { status: 404 });
     await assert.rejects(service.sendChunk(gateway, query(retry.id, 0), sink), { status: 410 });
