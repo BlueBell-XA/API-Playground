@@ -110,6 +110,14 @@ function management(app, store, dispatcher, config, version) {
         dispatcher.sensors.remote.setFirmware(req.params.gateway, (await json(req)).firmware_version));
     route('post', '/remote-management/:gateway/commands', async req =>
         dispatcher.sensors.remote.enqueue(req.params.gateway, await json(req)));
+    route('get', '/sensor-firmware/releases', () => dispatcher.sensors.firmware.releases());
+    route('post', '/sensor-firmware/releases', async req => dispatcher.sensors.firmware.addRelease(await json(req)));
+    route('get', '/sensor-firmware/:gateway/assignments', req =>
+        dispatcher.sensors.firmware.assignments(req.params.gateway));
+    route('post', '/sensor-firmware/:gateway/assignments', async req =>
+        dispatcher.sensors.firmware.assign(req.params.gateway, await json(req)));
+    route('post', '/sensor-firmware/:gateway/assignments/:id/cancel', req =>
+        dispatcher.sensors.firmware.cancel(req.params.gateway, req.params.id));
     route('put', '/sensors/config', async req => dispatcher.sensors.setEnabled((await json(req)).enabled));
     route('put', '/factory/sensors/:device', async req => dispatcher.sensors.reserve(req.params.device, await json(req)));
     route('put', '/factory/sensors/:device/completion', async req => dispatcher.sensors.complete(req.params.device, await json(req)));
@@ -265,6 +273,7 @@ function management(app, store, dispatcher, config, version) {
     });
     route('delete', '/files/:id', async req => {
         const { id } = getFile(req);
+        if (dispatcher.sensors.firmware.references(id)) throw new HttpError(409, 'File is retained by a sensor firmware release');
         const refs = store.references(id);
         if (refs.length && req.query.confirm !== 'true') throw new HttpError(409, 'File is referenced by endpoints ' + refs.join(', '));
         store.deleteFile(id);

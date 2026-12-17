@@ -8,6 +8,7 @@ const { join } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { HttpError, body, parseJSON, sendJSON } = require('./http-utils');
 const { install, createRemoteManagement } = require('./remote-management');
+const { installFirmware, createSensorFirmware, firmwarePath } = require('./sensor-firmware');
 const hex = (value, bytes) => typeof value === 'string' && new RegExp('^[0-9a-f]{' + bytes * 2 + '}$').test(value);
 const nonzero = value => /[1-9a-f]/.test(value);
 const deviceId = value => hex(value, 6) && nonzero(value) && !(parseInt(value.slice(0, 2), 16) & 1);
@@ -80,9 +81,10 @@ function createSensorService(store, config) {
     }
     // Management only adds tables. Keep the existing sensor schema readable
     // if the previous portal image is restored with the same database.
-    transaction(() => { install(db); db.exec('PRAGMA user_version=1'); });
+    transaction(() => { install(db); installFirmware(db); db.exec('PRAGMA user_version=1'); });
     const factory = id => decode(get('SELECT data FROM factory WHERE device=?', id));
     const remote = createRemoteManagement({ get, all, run, factory, approved: id => store.device(id)?.status === 'approved' });
+    const firmware = createSensorFirmware({ get, all, run, transaction, factory, store });
     const saveFactory = item => run('UPDATE factory SET data=? WHERE device=?', JSON.stringify(item), item.device);
     const enabled = () => Boolean(get('SELECT enabled FROM sensor_settings WHERE id=1').enabled);
     function enqueue(gateway, value) {
@@ -245,6 +247,13 @@ function createSensorService(store, config) {
             const base = { received: true, heartbeat_interval_seconds: 30, sensor_sync: sync };
             const extension = remote.heartbeat(gateway, envelope);
             const response = { ...base, ...extension };
+            firmware.observe(gateway, input.inventory);
+            const fuota = firmware.heartbeat(gateway, envelope.sensor_firmware);
+            if (fuota) response.sensor_firmware = fuota;
+            // Firmware discovery is repeatable. Yield space to commissioning
+            // and management before dropping their operations from this reply.
+            while (fuota?.assignments?.length && Buffer.byteLength(JSON.stringify(response)) > 4096) fuota.assignments.pop();
+            if (fuota && Buffer.byteLength(JSON.stringify(response)) > 4096) delete response.sensor_firmware;
             // Keep commissioning grants and result receipts ahead of the command queue.
             while (extension.commands?.length && Buffer.byteLength(JSON.stringify(response)) > 4096) extension.commands.pop();
             return Buffer.byteLength(JSON.stringify(response)) <= 4096 ? response : base;
@@ -297,12 +306,18 @@ function createSensorService(store, config) {
                 return { ...JSON.parse(row.data), received: row.received, gateway: row.gateway };
             }) };
     }
-    const handles = path => path.toLowerCase() === '/api/command-results' ||
+    const handles = path => [firmwarePath, '/api/command-results'].includes(path.toLowerCase()) ||
         path.split('/')[2]?.toLowerCase() === 'factory' || (enabled() && ['/api/heartbeat','/api/telemetry'].includes(path));
     const requestLimit = Math.min(config.requestBytes ?? 65536, 65536);
     async function handle(req, res, target, credentials) {
         try {
             check(enabled(), 'Enable Smarta sensor commissioning in the admin console first', 409);
+            if (target.path.toLowerCase() === firmwarePath) {
+                check(credentials.device, 'An authenticated Gateway token is required', 403);
+                check(req.method === 'GET', 'Method not allowed', 405);
+                await firmware.sendChunk(credentials.device.id, target.query, res);
+                return;
+            }
             const manufacturing = /^\/api\/factory\/sensors\/([0-9a-f]{12})(\/completion)?$/.exec(target.path);
             if (manufacturing) check(credentials.key, 'Factory API requires the deployment API key', 403);
             else check(credentials.device && ['/api/heartbeat','/api/telemetry','/api/command-results'].includes(target.path), 'An authenticated Gateway token is required', 403);
@@ -325,6 +340,9 @@ function createSensorService(store, config) {
         }
     }
     return { reserve, complete, putSchema, assign, revoke, heartbeat, telemetry, view, enabled, handles, handle,
+        firmware: { addRelease: firmware.addRelease, releases: firmware.releases, assignments: firmware.assignments,
+            references: firmware.references, assign: (gateway, input) => transaction(() => firmware.assign(gateway, input)),
+            cancel: firmware.cancel },
         remote: { view: remote.view, setEnabled: remote.setEnabled, setFirmware: remote.setFirmware,
             enqueue: (gateway, input) => transaction(() => remote.enqueue(gateway, input)),
             results: (gateway, input) => transaction(() => remote.results(gateway, input)) },

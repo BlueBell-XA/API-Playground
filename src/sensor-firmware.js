@@ -1,0 +1,219 @@
+'use strict';
+
+const { randomBytes } = require('node:crypto');
+const { HttpError } = require('./http-utils');
+const { readSlice, withFile } = require('./files');
+
+const chunkSize = 16384;
+const maxImageSize = 0x290000;
+const firmwarePath = '/api/sensor-firmware/chunk';
+const identifier = (value, digits) => typeof value === 'string' && value.length === digits && !/[^0-9a-f]/.test(value);
+const revision = value => typeof value === 'string' && value.length >= 1 && value.length <= 20 && !/[^A-Za-z0-9._-]/.test(value);
+const integer = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+const check = (condition, message, status = 400) => { if (!condition) throw new HttpError(status, message); };
+const terminal = ['confirmed', 'failed', 'rolled_back', 'cancelled'];
+const stages = ['queued', 'downloading', 'staged', 'transferring', 'verified', 'installing', ...terminal];
+const faults = ['', 'corrupt_first_chunk', 'unavailable'];
+
+function version(value) {
+    if (typeof value !== 'string' || /[^0-9.]/.test(value) ||
+        !/^(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}$/.test(value)) return null;
+    const parts = value.split('.').map(Number);
+    return parts.every(part => part <= 65535) ? parts : null;
+}
+
+function newer(target, running) {
+    const before = version(running), after = version(target);
+    if (!before || !after) return false;
+    const difference = after.findIndex((part, i) => part !== before[i]);
+    return difference >= 0 && after[difference] > before[difference];
+}
+
+function installFirmware(db) {
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS fuota_releases (
+            id TEXT PRIMARY KEY, file TEXT NOT NULL, product INTEGER NOT NULL, hw TEXT NOT NULL,
+            profile TEXT NOT NULL, version TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+            UNIQUE(product,hw,profile,version));
+        CREATE TABLE IF NOT EXISTS fuota_observed (
+            gateway TEXT NOT NULL, device TEXT NOT NULL, generation INTEGER NOT NULL,
+            profile TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(gateway,device,generation));
+        CREATE TABLE IF NOT EXISTS fuota_assignments (
+            id TEXT PRIMARY KEY, gateway TEXT NOT NULL, device TEXT NOT NULL, generation INTEGER NOT NULL,
+            release TEXT NOT NULL REFERENCES fuota_releases(id), source TEXT NOT NULL,
+            stage TEXT NOT NULL, sequence INTEGER NOT NULL DEFAULT 0, report TEXT,
+            cancelled INTEGER NOT NULL DEFAULT 0, fault TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS fuota_progress (
+            assignment TEXT PRIMARY KEY REFERENCES fuota_assignments(id), stage TEXT NOT NULL, bytes INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS fuota_assignments_gateway ON fuota_assignments(gateway,stage);
+        CREATE UNIQUE INDEX IF NOT EXISTS fuota_one_active ON fuota_assignments(gateway,device,generation)
+            WHERE stage NOT IN ('confirmed','failed','rolled_back','cancelled');`);
+}
+
+function createSensorFirmware({ get, all, run, transaction, factory, store }) {
+    const approved = gateway => identifier(gateway, 64) && store.device(gateway)?.status === 'approved';
+    const active = stage => !terminal.includes(stage);
+    const releaseFor = id => get('SELECT * FROM fuota_releases WHERE id=?', id);
+    const assignmentFor = id => get('SELECT * FROM fuota_assignments WHERE id=?', id);
+    const registered = (gateway, device, generation) => {
+        const sensor = factory(device);
+        return sensor?.gateway === gateway && sensor.generation === generation && sensor.status === 'authorised' &&
+            get('SELECT 1 FROM registrations WHERE gateway=? AND device=? AND generation=?', gateway, device, generation)
+            ? sensor : null;
+    };
+    const compatible = (sensor, observed, release) => sensor && observed && release &&
+        sensor.product === release.product && sensor.hardware_revision === release.hw &&
+        observed.profile === release.profile && newer(release.version, observed.version);
+
+    async function addRelease(input) {
+        check(input?.product === 0x0101 && revision(input.hardware_revision) &&
+            version(input.version)?.every(part => part <= 255) &&
+            ['direct', 'expander'].includes(input.fuota_profile), 'Invalid radar firmware release');
+        check(typeof input.file === 'string' && /^[0-9a-f-]{36}$/.test(input.file), 'Invalid uploaded file ID');
+        const file = store.file(input.file);
+        check(file && identifier(file.sha256, 64) && integer(file.size, 288, maxImageSize), 'Invalid firmware file');
+        const header = await withFile(store.filePath(file.id), handle => readSlice(handle, 0, 288));
+        const field = offset => header.subarray(offset, offset + 32).toString('latin1').split('\0', 1)[0];
+        const suffix = '-fuota-' + input.fuota_profile;
+        check(header[0] === 0xe9 && header.readUInt16LE(12) === 9 && header.readUInt32LE(32) === 0xabcd5432 &&
+            field(80) === 'smarta_radar_sensor' &&
+            [input.version + suffix, input.version + '-dev' + suffix].includes(field(48)),
+            'ESP application identity, version or FUOTA profile mismatch');
+        return transaction(() => {
+            check(store.file(file.id)?.sha256 === file.sha256, 'Firmware upload changed', 409);
+            const { product, version, hardware_revision: hw, fuota_profile: profile } = input;
+            const prior = get('SELECT * FROM fuota_releases WHERE product=? AND hw=? AND profile=? AND version=?',
+                product, hw, profile, version);
+            check(!prior || prior.sha256 === file.sha256, 'Release already exists with different content', 409);
+            if (prior) return prior;
+            const id = randomBytes(16).toString('hex');
+            run('INSERT INTO fuota_releases VALUES(?,?,?,?,?,?,?,?)', id, file.id, product, hw, profile, version, file.sha256, file.size);
+            return releaseFor(id);
+        });
+    }
+
+    function observe(gateway, inventory) {
+        if (!identifier(inventory?.device, 12) || !integer(inventory.generation, 1, 0xffffffff)) return;
+        const sensor = registered(gateway, inventory.device, inventory.generation);
+        if (!sensor || inventory.product !== sensor.product || inventory.hardware_revision !== sensor.hardware_revision ||
+            !version(inventory.running_firmware)) return;
+        const profile = ['direct', 'expander'].includes(inventory.fuota_profile) ? inventory.fuota_profile : '';
+        run(`INSERT INTO fuota_observed VALUES(?,?,?,?,?) ON CONFLICT(gateway,device,generation)
+            DO UPDATE SET profile=excluded.profile,version=excluded.version`, gateway, inventory.device, inventory.generation,
+            profile, inventory.running_firmware);
+    }
+
+    function assign(gateway, input) {
+        check(approved(gateway), 'Gateway is not authorised', 403);
+        check(identifier(input?.device, 12) && integer(input.generation, 1, 0xffffffff) &&
+            identifier(input.release, 32) && identifier(input.id, 32) &&
+            faults.includes(input.fault ?? ''), 'Invalid firmware assignment');
+        const { device, generation } = input;
+        const fault = input.fault ?? '';
+        const replay = assignmentFor(input.id);
+        if (replay) {
+            check(replay.gateway === gateway && replay.device === device && replay.generation === generation &&
+                replay.release === input.release && replay.fault === fault, 'Firmware assignment ID conflicts', 409);
+            return replay;
+        }
+        const prior = get(`SELECT * FROM fuota_assignments WHERE gateway=? AND device=? AND generation=?
+            AND stage NOT IN ('confirmed','failed','rolled_back','cancelled')`, gateway, device, generation);
+        check(!prior, 'Sensor already has an active update', 409);
+        const sensor = registered(gateway, device, generation);
+        const observed = get('SELECT profile,version FROM fuota_observed WHERE gateway=? AND device=? AND generation=?',
+            gateway, device, generation);
+        const release = releaseFor(input.release);
+        check(compatible(sensor, observed, release), 'Firmware is incompatible with the confirmed sensor inventory', 409);
+        check(get(`SELECT count(*) AS count FROM fuota_assignments WHERE gateway=?
+            AND stage NOT IN ('confirmed','failed','rolled_back','cancelled')`, gateway).count < 16, 'Firmware queue full', 409);
+        run(`INSERT INTO fuota_assignments(id,gateway,device,generation,release,source,stage,fault)
+            VALUES(?,?,?,?,?,?,'queued',?)`, input.id, gateway, device, generation, release.id, observed.version, fault);
+        return assignmentFor(input.id);
+    }
+
+    function cancel(gateway, id) {
+        const job = identifier(id, 32) && assignmentFor(id);
+        check(job && job.gateway === gateway, 'Unknown firmware assignment', 404);
+        if (active(job.stage)) run('UPDATE fuota_assignments SET cancelled=1 WHERE id=?', id);
+        return assignmentFor(id);
+    }
+
+    function heartbeat(gateway, input) {
+        if (input?.version !== 1) return null;
+        let receipt;
+        const report = input.report;
+        if (identifier(report?.id, 32) && integer(report.sequence, 1, 0xffffffff) && stages.includes(report.stage) &&
+            report.stage !== 'queued' && integer(report.bytes, 0, maxImageSize) &&
+            (report.running_version == null || version(report.running_version))) {
+            const job = assignmentFor(report.id);
+            if (job?.gateway === gateway) {
+                const release = releaseFor(job.release);
+                const encoded = JSON.stringify({ stage: report.stage, bytes: report.bytes, running_version: report.running_version ?? null });
+                if (job.sequence === report.sequence && job.report === encoded) receipt = { id: job.id, sequence: job.sequence };
+                else if (active(job.stage) && report.sequence === job.sequence + 1 && report.bytes <= release.size &&
+                    (!['installing', 'confirmed', 'rolled_back'].includes(report.stage) ||
+                        ['verified', 'installing'].includes(job.stage)) &&
+                    (report.stage !== 'confirmed' || (report.running_version === release.version && report.bytes === release.size)) &&
+                    (report.stage !== 'rolled_back' || report.running_version === job.source)) {
+                    run('UPDATE fuota_assignments SET stage=?,sequence=?,report=? WHERE id=?',
+                        report.stage, report.sequence, encoded, job.id);
+                    receipt = { id: job.id, sequence: report.sequence };
+                }
+            }
+        }
+        const progress = input.progress;
+        if (identifier(progress?.id, 32) && ['downloading', 'transferring'].includes(progress.stage) &&
+            integer(progress.bytes, 0, maxImageSize)) {
+            const job = assignmentFor(progress.id);
+            if (job?.gateway === gateway && active(job.stage) && progress.bytes <= releaseFor(job.release).size)
+                run(`INSERT INTO fuota_progress VALUES(?,?,?) ON CONFLICT(assignment) DO UPDATE SET
+                    stage=excluded.stage,bytes=excluded.bytes WHERE stage!=excluded.stage OR bytes!=excluded.bytes`,
+                    job.id, progress.stage, progress.bytes);
+        }
+        const jobs = all(`SELECT * FROM fuota_assignments WHERE gateway=?
+            AND stage NOT IN ('confirmed','failed','rolled_back','cancelled') ORDER BY rowid LIMIT 4`, gateway);
+        return { version: 1, ...(receipt ? { receipt } : {}), assignments: jobs.map(job => {
+            const release = releaseFor(job.release);
+            const cancelled = Boolean(job.cancelled || !registered(gateway, job.device, job.generation));
+            return { id: job.id, device: job.device, generation: job.generation, cancelled,
+                product: release.product, hardware_revision: release.hw, source_version: job.source, version: release.version,
+                fuota_profile: release.profile, size: release.size, sha256: release.sha256,
+                chunkSize, chunkCount: Math.ceil(release.size / chunkSize) };
+        }) };
+    }
+
+    async function sendChunk(gateway, query, res) {
+        const ids = query.getAll('assignment'), indexes = query.getAll('index');
+        check(ids.length === 1 && identifier(ids[0], 32) && indexes.length === 1 &&
+            /^(0|[1-9][0-9]{0,3})$/.test(indexes[0]), 'Invalid firmware chunk selector');
+        const job = assignmentFor(ids[0]);
+        check(approved(gateway) && job?.gateway === gateway && active(job.stage) && !job.cancelled &&
+            registered(gateway, job.device, job.generation), 'Firmware assignment unavailable', 404);
+        check(job.fault !== 'unavailable', 'Injected sensor firmware outage', 503);
+        const release = releaseFor(job.release);
+        const start = Number(indexes[0]) * chunkSize;
+        check(start < release.size, 'Firmware chunk outside image', 416);
+        const length = Math.min(chunkSize, release.size - start);
+        const bytes = await withFile(store.filePath(release.file), handle => readSlice(handle, start, length));
+        const current = assignmentFor(job.id);
+        check(approved(gateway) && active(current.stage) && !current.cancelled && registered(gateway, job.device, job.generation),
+            'Firmware assignment unavailable', 404);
+        if (!start && job.fault === 'corrupt_first_chunk') bytes[0] ^= 1;
+        res.writeHead(206, { 'content-type': 'application/octet-stream', 'content-length': length,
+            'content-range': `bytes ${start}-${start + length - 1}/${release.size}`, 'cache-control': 'no-store' });
+        res.end(bytes);
+    }
+
+    return { addRelease, assign, cancel, observe, heartbeat, sendChunk,
+        releases: () => all('SELECT * FROM fuota_releases ORDER BY rowid DESC'),
+        assignments: gateway => all(`SELECT j.*, r.version, r.size, o.version AS observed_version, p.bytes AS progress_bytes
+            FROM fuota_assignments j JOIN fuota_releases r ON r.id=j.release
+            LEFT JOIN fuota_observed o ON o.gateway=j.gateway AND o.device=j.device AND o.generation=j.generation
+            LEFT JOIN fuota_progress p ON p.assignment=j.id AND p.stage=j.stage
+            WHERE j.gateway=? ORDER BY j.rowid DESC LIMIT 100`, gateway).map(row => ({
+            ...row, report: row.report ? JSON.parse(row.report) : null
+        })),
+        references: file => Boolean(get('SELECT 1 FROM fuota_releases WHERE file=?', file)) };
+}
+
+module.exports = { createSensorFirmware, firmwarePath, installFirmware };

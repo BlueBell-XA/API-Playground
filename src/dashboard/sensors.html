@@ -81,6 +81,43 @@
       </template>
     </section>
     <section class="pg-card">
+      <h2>Sensor firmware</h2>
+      <details @toggle="sensorFirmwareOpen">
+        <summary>Manage radar releases and updates</summary>
+        <form @submit.prevent="registerSensorFirmware">
+          <label>Binary uploaded on Files <select v-model="sensorFirmware.file" required>
+            <option value="">Select a binary</option>
+            <option v-for="file in firmwareFiles" :key="file.id" :value="file.id">{{ file.displayName }}</option>
+          </select></label>
+          <label>Hardware revision <input v-model.trim="sensorFirmware.hardware_revision" maxlength="20" required></label>
+          <label>Version <input v-model.trim="sensorFirmware.version" placeholder="MAJOR.MINOR.PATCH" required></label>
+          <label>Radar boot profile <select v-model="sensorFirmware.fuota_profile">
+            <option value="direct">Direct wake</option><option value="expander">Expander wake</option>
+          </select></label>
+          <button :disabled="busy || !sensorFirmware.file">Register release</button>
+        </form>
+        <p v-if="!remoteGateway">Select the sensor’s Gateway under Remote management.</p>
+        <form v-else @submit.prevent="assignSensorFirmware">
+          <label>Sensor <select v-model="sensorFirmwareTarget" required>
+            <option value="">Select an active registration</option>
+            <option v-for="sensor in remoteTargets" :key="sensor.device" :value="sensor.device">{{ sensor.serial }}</option>
+          </select></label>
+          <label>Release <select v-model="sensorFirmwareRelease" required>
+            <option value="">Select a release</option>
+            <option v-for="release in sensorFirmwareChoices" :key="release.id" :value="release.id">{{ release.version }} · {{ release.profile }}</option>
+          </select></label>
+          <button :disabled="busy || !state.enabled">Queue sensor update</button>
+        </form>
+        <article v-for="job in sensorFirmwareJobs" :key="job.id">
+          <p>{{ job.device }} · {{ job.stage }} · running {{ job.report?.running_version || job.observed_version || job.source }} · target {{ job.version }}</p>
+          <progress :value="job.progress_bytes ?? job.report?.bytes ?? 0" :max="job.size" :aria-label="'Image bytes for ' + job.device"></progress>
+          <button v-if="!job.cancelled && !['confirmed','failed','rolled_back','cancelled'].includes(job.stage)"
+            :disabled="busy" @click="cancelSensorFirmware(job)">Cancel update</button>
+          <span v-else-if="job.cancelled && !['confirmed','failed','rolled_back','cancelled'].includes(job.stage)">Cancellation pending</span>
+        </article>
+      </details>
+    </section>
+    <section class="pg-card">
       <h2>Factory registration</h2>
       <p>Import the private portal-registration.json produced for this physical sensor. The key is retained privately and never displayed in the sensor list.</p>
       <label>Factory registration JSON <input type="file" accept=".json,application/json" :disabled="busy" @change="factoryFile"></label>
@@ -132,8 +169,16 @@ export default {
         remote:{gateway:null,inventory:[],commands:[],metrics:[]}, remoteExpiry:60, remoteSlot:0, firmwareVersion:'',
         gatewaySounds:[['sound_startup','Startup sound'],['sound_button','Button sound'],['sound_alerts','Alert sounds']],
         gatewaySettings:{}, gatewaySettingsKnown:false,
-        sensorSettings:{}, sensorSettingsKnown:false }),
+        sensorSettings:{}, sensorSettingsKnown:false,
+        firmwareFiles:[], sensorFirmwareReleases:[], sensorFirmwareJobs:[], showSensorFirmware:false,
+        sensorFirmware:{file:'',hardware_revision:'',version:'',fuota_profile:'direct'},
+        sensorFirmwareTarget:'', sensorFirmwareRelease:'', sensorFirmwareRequest:null }),
     computed:{
+        sensorFirmwareChoices() {
+            const sensor = this.remoteTargets.find(item => item.device === this.sensorFirmwareTarget)
+            return sensor ? this.sensorFirmwareReleases.filter(release => release.product === sensor.product &&
+                release.hw === sensor.hardware_revision) : []
+        },
         remoteTargets() {
             return this.state.sensors.filter(sensor => sensor.gateway === this.remoteGateway &&
                 sensor.status === 'authorised' && sensor.generation > 0 &&
@@ -156,15 +201,19 @@ export default {
             this.state = state
             this.gateways = devices.filter(device => device.status === 'approved')
             await this.loadRemote()
+            if (this.showSensorFirmware) await this.loadSensorFirmware(false)
         },
         async selectRemoteGateway() {
             this.remoteTarget = ''
             this.remoteAction = 'gateway.status'
             this.remote = { gateway: null, inventory: [], commands: [], metrics: [] }
             this.firmwareVersion = ''
+            this.sensorFirmwareTarget = this.sensorFirmwareRelease = ''
+            this.sensorFirmwareJobs = []
             await this.act(async()=>{
                 await this.loadRemote()
                 this.firmwareVersion = this.remote.firmware_version || ''
+                if (this.showSensorFirmware) await this.loadSensorFirmware(false)
             })
         },
         async loadRemote() {
@@ -176,6 +225,47 @@ export default {
             const gateway = this.remoteGateway
             const data = await request('/remote-management/' + gateway)
             if (this.remoteGateway === gateway) this.remote = data
+        },
+        async sensorFirmwareOpen(event) {
+            this.showSensorFirmware = event.target.open
+            if (this.showSensorFirmware) await this.act(() => this.loadSensorFirmware(true))
+        },
+        async loadSensorFirmware(loadFiles) {
+            const gateway = this.remoteGateway
+            const [releases, jobs] = await Promise.all([request('/sensor-firmware/releases'),
+                gateway ? request('/sensor-firmware/' + gateway + '/assignments') : []])
+            this.sensorFirmwareReleases = releases
+            if (this.remoteGateway === gateway) this.sensorFirmwareJobs = jobs
+            if (loadFiles) this.firmwareFiles = await request('/files')
+        },
+        async registerSensorFirmware() {
+            await this.act(async () => {
+                await request('/sensor-firmware/releases', 'POST', { ...this.sensorFirmware, product:257 })
+                await this.loadSensorFirmware(false)
+            }, 'Sensor firmware release registered')
+        },
+        async assignSensorFirmware() {
+            const sensor = this.remoteTargets.find(item => item.device === this.sensorFirmwareTarget)
+            if (!sensor || !this.sensorFirmwareChoices.some(item => item.id === this.sensorFirmwareRelease)) return
+            const gateway = this.remoteGateway
+            const assignment = { device:sensor.device, generation:sensor.generation, release:this.sensorFirmwareRelease }
+            const key = JSON.stringify({ gateway, ...assignment })
+            if (this.sensorFirmwareRequest?.key !== key) {
+                const bytes = crypto.getRandomValues(new Uint8Array(16))
+                this.sensorFirmwareRequest = { key, id:Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('') }
+            }
+            await this.act(async () => {
+                await request('/sensor-firmware/' + gateway + '/assignments', 'POST',
+                    { ...assignment, id:this.sensorFirmwareRequest.id })
+                this.sensorFirmwareRequest = null
+                await this.loadSensorFirmware(false)
+            }, 'Sensor update queued')
+        },
+        async cancelSensorFirmware(job) {
+            await this.act(async () => {
+                await request('/sensor-firmware/' + job.gateway + '/assignments/' + job.id + '/cancel', 'POST')
+                await this.loadSensorFirmware(false)
+            }, 'Sensor update cancellation requested')
         },
         prepareConfiguration() {
             if (this.remoteAction === 'sensor.configure') {

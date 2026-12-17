@@ -1,0 +1,100 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { mkdtemp, rm, writeFile } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { test } = require('node:test');
+const { createSensorFirmware, installFirmware } = require('../src/sensor-firmware');
+
+test('sensor firmware compatibility, indexed delivery, fault injection and exact receipts', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'playground-fuota-'));
+    t.after(() => rm(dir, { force: true, recursive: true }));
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    db.exec('CREATE TABLE registrations(gateway TEXT, device TEXT, generation INTEGER)');
+    installFirmware(db);
+    const gateway = '01'.repeat(32), otherGateway = '02'.repeat(32);
+    const device = '02aabbccddee', generation = 9;
+    db.prepare('INSERT INTO registrations VALUES(?,?,?)').run(gateway, device, generation);
+    const sensor = { gateway, device, generation, status: 'authorised', product: 257, hardware_revision: 'A1' };
+    const image = Buffer.alloc(17000, 0x4c);
+    image[0] = 0xe9;
+    image.writeUInt16LE(9, 12);
+    image.writeUInt32LE(0xabcd5432, 32);
+    image.fill(0, 48, 112);
+    image.write('0.3.1-dev-fuota-direct', 48);
+    image.write('smarta_radar_sensor', 80);
+    const file = { id: '3f795ef6-0474-4de1-b00d-f21d221d4f96', size: image.length,
+        sha256: createHash('sha256').update(image).digest('hex') };
+    const path = join(dir, file.id);
+    await writeFile(path, image);
+    const service = createSensorFirmware({
+        get: (sql, ...args) => db.prepare(sql).get(...args),
+        all: (sql, ...args) => db.prepare(sql).all(...args),
+        run: (sql, ...args) => db.prepare(sql).run(...args),
+        transaction(operation) {
+            db.exec('BEGIN IMMEDIATE');
+            try { const result = operation(); db.exec('COMMIT'); return result; }
+            catch (error) { db.exec('ROLLBACK'); throw error; }
+        },
+        factory: id => id === device ? sensor : null,
+        store: { file: id => id === file.id ? file : null, filePath: () => path,
+            device: id => [gateway, otherGateway].includes(id) ? { status: 'approved' } : null }
+    });
+    const releaseInput = { file: file.id, product: 257, hardware_revision: 'A1', version: '0.3.1', fuota_profile: 'direct' };
+    const release = await service.addRelease(releaseInput);
+    assert.equal((await service.addRelease(releaseInput)).id, release.id);
+    assert.equal(service.references(file.id), true);
+    await assert.rejects(service.addRelease({ ...releaseInput, fuota_profile: 'expander' }), { status: 400 });
+    await assert.rejects(service.addRelease({ ...releaseInput, version: '0.3.2' }), { status: 400 });
+
+    const id = 'aa'.repeat(16);
+    const input = { id, device, generation, release: release.id };
+    const inventory = { device, generation, product: 257, hardware_revision: 'A1', running_firmware: '0.3.0' };
+    service.observe(gateway, inventory);
+    assert.throws(() => service.assign(gateway, input), { status: 409 });
+    service.observe(gateway, { ...inventory, fuota_profile: 'expander' });
+    assert.throws(() => service.assign(gateway, input), { status: 409 });
+    service.observe(gateway, { ...inventory, fuota_profile: 'direct' });
+    assert.throws(() => service.assign(otherGateway, input), { status: 409 });
+    assert.equal(service.assign(gateway, input).stage, 'queued');
+    assert.equal(service.assign(gateway, input).id, id);
+    assert.throws(() => service.assign(gateway, { ...input, id: 'ab'.repeat(16) }), { status: 409 });
+    assert.equal(service.heartbeat(gateway, {}), null);
+    const heartbeat = (report, owner = gateway) => service.heartbeat(owner, { version: 1, report });
+    assert.deepEqual(heartbeat().assignments.map(item => [item.id, item.source_version, item.chunkCount]), [[id, '0.3.0', 2]]);
+    assert.deepEqual(heartbeat(null, otherGateway).assignments, []);
+
+    let response;
+    const sink = { writeHead(status, headers) { response = { status, headers }; }, end(bytes) { response.bytes = bytes; } };
+    const query = (assignment, index) => new URLSearchParams({ assignment, index });
+    await assert.rejects(service.sendChunk(otherGateway, query(id, 0), sink), { status: 404 });
+    await service.sendChunk(gateway, query(id, 1), sink);
+    assert.equal(response.status, 206);
+    assert.equal(response.headers['content-range'], 'bytes 16384-16999/17000');
+    assert.deepEqual(response.bytes, image.subarray(16384));
+    await assert.rejects(service.sendChunk(gateway, query(id, 2), sink), { status: 416 });
+
+    const report = { id, sequence: 2, stage: 'confirmed', bytes: image.length, running_version: '0.3.0' };
+    assert.equal(heartbeat(report).receipt, undefined);
+    assert.deepEqual(heartbeat({ id, sequence: 1, stage: 'verified', bytes: image.length }).receipt, { id, sequence: 1 });
+    report.running_version = '0.3.1';
+    assert.deepEqual(heartbeat(report).receipt, { id, sequence: 2 });
+    assert.deepEqual(heartbeat(report).receipt, { id, sequence: 2 });
+    assert.equal(heartbeat({ ...report, stage: 'failed' }).receipt, undefined);
+    assert.deepEqual(heartbeat().assignments, []);
+    assert.equal(service.assign(gateway, input).stage, 'confirmed');
+
+    const retry = { ...input, id: 'ac'.repeat(16), fault: 'corrupt_first_chunk' };
+    service.assign(gateway, retry);
+    await service.sendChunk(gateway, query(retry.id, 0), sink);
+    assert.equal(response.bytes[0], image[0] ^ 1);
+    assert.deepEqual(response.bytes.subarray(1), image.subarray(1, 16384));
+    service.cancel(gateway, retry.id);
+    assert.equal(heartbeat().assignments[0].cancelled, true);
+    await assert.rejects(service.sendChunk(gateway, query(retry.id, 0), sink), { status: 404 });
+    assert.equal(heartbeat({ id: retry.id, sequence: 1, stage: 'cancelled', bytes: 0 }).receipt.id, retry.id);
+});
