@@ -128,6 +128,14 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     assert.equal(heartbeat({ ...report, id: offline.id, sequence: 4 }).receipt.sequence, 4);
     assert.equal(service.cancel(gateway, offline.id).stage, 'confirmed');
 
+    const power = { ...input, id: 'ae'.repeat(16) };
+    service.assign(gateway, power);
+    const powerFailure = { id: power.id, sequence: 1, stage: 'failed', bytes: 0, reason: 'sensor_power' };
+    assert.equal(heartbeat(powerFailure).receipt, undefined);
+    assert.equal(heartbeat({ id: power.id, sequence: 1, stage: 'transferring', bytes: 0 }).receipt.sequence, 1);
+    assert.equal(heartbeat({ ...powerFailure, sequence: 2 }).receipt.sequence, 2);
+    assert.equal(service.assignments(gateway)[0].report.reason, 'sensor_power');
+
     const fleet = Array.from({ length: 17 }, (_, index) => ({
         ...input, device: `02${index.toString(16).padStart(10, '0')}`,
         id: (index + 1).toString(16).padStart(32, '0')

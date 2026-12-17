@@ -110,7 +110,7 @@
           <button :disabled="busy || !state.enabled || !sensorFirmwareChoices.some(release => release.id === sensorFirmwareRelease)">Queue sensor update</button>
         </form>
         <article v-for="job in sensorFirmwareJobs" :key="job.id">
-          <p>{{ job.device }} · {{ job.report?.reason === 'confirmation_timeout' ? 'Confirmation timed out' : job.stage }} · running {{ job.observed_version || job.report?.running_version || job.source }} · target {{ job.version }}</p>
+          <p>{{ job.device }} · {{ sensorFirmwareStage(job) }} · running {{ job.observed_version || job.report?.running_version || job.source }} · target {{ job.version }}</p>
           <p v-if="job.observed_version && job.report?.running_version && job.report.running_version !== job.observed_version">Update reported {{ job.report.running_version }}</p>
           <progress :value="job.progress_bytes ?? job.report?.bytes ?? 0" :max="job.size" :aria-label="'Image bytes for ' + job.device"></progress>
           <button v-if="!job.cancelled && ['queued','downloading','staged','transferring'].includes(job.stage)"
@@ -205,6 +205,11 @@ export default {
         }
     },
     methods:{
+        sensorFirmwareStage(job) {
+            if (job.report?.reason === 'confirmation_timeout') return 'Confirmation timed out'
+            if (job.report?.reason === 'sensor_power') return 'Sensor power check failed'
+            return job.stage
+        },
         async load() {
             const [state,devices] = await Promise.all([request('/sensors'),request('/devices')])
             this.state = state

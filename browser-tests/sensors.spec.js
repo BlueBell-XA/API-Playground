@@ -145,4 +145,8 @@ test('shows eligible radar releases, progress and the activation boundary', asyn
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     await expect(row).toContainText('confirmed · running 0.3.1');
     await expect(queue).toBeDisabled();
+    jobs.push({ id: 'power-failure', device, gateway, stage: 'failed', observed_version: '0.3.1',
+        version: '0.3.2', size: 32768, report: { bytes: 32768, reason: 'sensor_power' } });
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(card.getByText(/Sensor power check failed.*running 0.3.1.*target 0.3.2/)).toBeVisible();
 });
