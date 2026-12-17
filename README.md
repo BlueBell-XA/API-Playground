@@ -48,7 +48,7 @@ Compose-compatible NAS management interface.
 name: api-playground
 services:
   app:
-    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.3.0}
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.3.1}
     init: true
     restart: unless-stopped
     read_only: true
@@ -84,7 +84,7 @@ services:
       - playground-data:/data
     networks: [origin, control]
   ingress:
-    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.3.0}
+    image: ${PLAYGROUND_IMAGE:-ghcr.io/bluebell-xa/api-playground:1.3.1}
     command: ["node", "src/ingress.js"]
     init: true
     restart: unless-stopped

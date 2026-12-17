@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1
+
+- Prefill Gateway and sensor configuration from confirmed settings so a partial edit preserves the other fields.
+- Keep all active remote commands visible when the Gateway queue is full.
+- Verify durable command and receipt recovery after a Playground restart. Apply the Debian login and passwd package fixes.
+
 ## 1.3.0
 
 - Add opt-in Smarta Gateway and sensor remote management, including command authoring, result history and requested and confirmed configuration versions.
