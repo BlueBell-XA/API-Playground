@@ -512,6 +512,66 @@ test('never stores or logs plaintext issued tokens and keeps registrations acros
     assert.equal(JSON.stringify(await operation('/pending')).includes(token), false);
 });
 
+test('recovers pending Gateway commands and exact receipts after a full HTTP service outage', async () => {
+    const device = makeDevice();
+    await register(device.id, { name: 'Management outage fixture' });
+    const { access_token: token } = await login(device);
+    const viewPath = '/remote-management/' + device.id;
+    const post = (path, body) => fetch(api + path, {
+        method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, body: JSON.stringify(body)
+    });
+    async function exchange(path, body) {
+        const response = await post(path, body);
+        const payload = await response.json();
+        assert.equal(response.status, 200, path + ' ' + JSON.stringify(payload));
+        return payload;
+    }
+    const heartbeat = (accepted_through = '0000000000000000') => ({
+        management: { version: 1, storage_ready: true, accepted_through,
+            requested_version: 0, applied_version: 0, config_error: 'none' }
+    });
+    const upload = (id, result) => ({ version: 1, command_results: [
+        { id, state: 'completed', error: 'none', attempts: 1, phases: 22, result }
+    ] });
+    const receipt = id => ({ version: 1, receipts: [{ id, state: 'completed' }] });
+    const queue = type => operation(viewPath + '/commands', 'POST', { type });
+
+    await operation('/sensors/config', 'PUT', { enabled: true });
+    await operation('/remote-management/config', 'PUT', { enabled: true });
+    try {
+        assert.equal((await exchange('/api/heartbeat', heartbeat())).management.result_upload, true);
+        const first = await queue('gateway.status');
+        const next = await queue('gateway.firmware');
+        const sent = (await exchange('/api/heartbeat', heartbeat())).commands;
+        assert.deepEqual(sent.map(command => command.id), [first.id, next.id]);
+        const firstReport = upload(first.id, { ppp: true, faults: 0 });
+        assert.deepEqual(await exchange('/api/command-results', firstReport), receipt(first.id));
+
+        // Stop both HTTP listeners and reuse the same data directory on recovery.
+        await stop();
+        await assert.rejects(post('/api/command-results', firstReport), error =>
+            ['ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET'].includes(error.cause?.code));
+        await start();
+
+        const recovered = await exchange('/api/heartbeat', heartbeat(first.id));
+        assert.equal(recovered.management.result_upload, true);
+        assert.deepEqual(recovered.commands, [sent[1]]);
+        assert.deepEqual(await exchange('/api/command-results', firstReport), receipt(first.id));
+        assert.deepEqual(await exchange('/api/command-results', upload(first.id, { ppp: false, faults: 0 })),
+            { version: 1, receipts: [] });
+        const nextReport = upload(next.id, { running: '0.2.0-dev' });
+        assert.deepEqual(await exchange('/api/command-results', nextReport), receipt(next.id));
+        const state = await operation(viewPath);
+        assert.deepEqual(state.commands.map(({ id, state }) => [id, state]),
+            [[next.id, 'completed'], [first.id, 'completed']]);
+        const later = await queue('gateway.diagnostics');
+        assert.equal(BigInt('0x' + later.id), BigInt('0x' + next.id) + 1n);
+    } finally {
+        await operation('/remote-management/config', 'PUT', { enabled: false });
+        await operation('/sensors/config', 'PUT', { enabled: false });
+    }
+});
+
 test('separates authentication traffic from API capacity and bounds per-device polling', async () => {
     await stop();
     env.MAX_AUTH_REQUESTS_PER_MINUTE = '70';
