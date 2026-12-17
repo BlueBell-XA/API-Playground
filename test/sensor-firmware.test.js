@@ -20,6 +20,7 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     const device = '02aabbccddee', generation = 9;
     db.prepare('INSERT INTO registrations VALUES(?,?,?)').run(gateway, device, generation);
     const sensor = { gateway, device, generation, status: 'authorised', product: 257, hardware_revision: 'A1' };
+    const sensors = new Map([[device, sensor]]);
     const image = Buffer.alloc(17000, 0x4c);
     image[0] = 0xe9;
     image.writeUInt16LE(9, 12);
@@ -40,7 +41,7 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
             try { const result = operation(); db.exec('COMMIT'); return result; }
             catch (error) { db.exec('ROLLBACK'); throw error; }
         },
-        factory: id => id === device ? sensor : null,
+        factory: id => sensors.get(id),
         store: { file: id => id === file.id ? file : null, filePath: () => path,
             device: id => [gateway, otherGateway].includes(id) ? { status: 'approved' } : null }
     });
@@ -124,4 +125,21 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     assert.throws(() => service.cancel(gateway, offline.id), { status: 409 });
     assert.equal(heartbeat({ ...report, id: offline.id, sequence: 4 }).receipt.sequence, 4);
     assert.equal(service.cancel(gateway, offline.id).stage, 'confirmed');
+
+    const fleet = Array.from({ length: 17 }, (_, index) => ({
+        ...input, device: `02${index.toString(16).padStart(10, '0')}`,
+        id: (index + 1).toString(16).padStart(32, '0')
+    }));
+    for (const target of fleet) {
+        sensors.set(target.device, { ...sensor, device: target.device });
+        db.prepare('INSERT INTO registrations VALUES(?,?,?)').run(gateway, target.device, generation);
+        service.observe(gateway, { ...inventory, device: target.device, fuota_profile: 'direct' });
+    }
+    for (const target of fleet.slice(0, 16)) assert.equal(service.assign(gateway, target).stage, 'queued');
+    assert.throws(() => service.assign(gateway, fleet[16]), { status: 409, message: 'Firmware queue full' });
+    assert.deepEqual(heartbeat().assignments.map(job => job.id), fleet.slice(0, 4).map(job => job.id));
+    service.cancel(gateway, fleet[0].id);
+    assert.equal(heartbeat({ id: fleet[0].id, sequence: 1, stage: 'cancelled', bytes: 0 }).receipt.id, fleet[0].id);
+    assert.equal(service.assign(gateway, fleet[16]).stage, 'queued');
+    assert.deepEqual(heartbeat().assignments.map(job => job.id), fleet.slice(1, 5).map(job => job.id));
 });
