@@ -320,7 +320,10 @@ function createRemoteManagement({ get, all, run, factory, approved, now = () => 
             });
         return { enabled: enabled(), gateway: status ? { ...status, requested: requestedVersion('', 0, status) } : null,
             firmware_version: firmwareFor(gateway), inventory,
-            commands: all(`SELECT command,report,created,state FROM remote_commands WHERE gateway=? ORDER BY id DESC LIMIT 100`, gateway)
+            commands: all(`SELECT command,report,created,state FROM remote_commands WHERE gateway=? AND (
+                id IN (SELECT id FROM remote_commands WHERE gateway=? ORDER BY id DESC LIMIT 100)
+                OR (state IN ('queued','dispatched','acknowledged') AND (expires>=? OR id>?)))
+                ORDER BY id DESC`, gateway, gateway, now(), status?.accepted ?? zero)
                 .map(row => ({ ...JSON.parse(row.command), created: row.created, state: row.state, report: JSON.parse(row.report) })),
             metrics: all('SELECT received,sample FROM remote_metrics WHERE gateway=? ORDER BY rowid DESC LIMIT 24', gateway)
                 .map(row => ({ received: row.received, ...JSON.parse(row.sample) })) };
