@@ -103,4 +103,10 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     assert.equal(heartbeat().assignments[0].cancelled, true);
     await assert.rejects(service.sendChunk(gateway, query(retry.id, 0), sink), { status: 404 });
     assert.equal(heartbeat({ id: retry.id, sequence: 1, stage: 'cancelled', bytes: 0 }).receipt.id, retry.id);
+
+    const offline = { ...input, id: 'ad'.repeat(16), fault: 'unavailable' };
+    service.assign(gateway, offline);
+    await assert.rejects(service.sendChunk(gateway, query(offline.id, 0), sink), { status: 503 });
+    assert.equal(heartbeat().assignments[0].id, offline.id);
+    assert.equal(service.assignments(gateway)[0].stage, 'queued');
 });
