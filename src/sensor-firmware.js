@@ -14,6 +14,7 @@ const check = (condition, message, status = 400) => { if (!condition) throw new 
 const terminal = ['confirmed', 'failed', 'rolled_back', 'cancelled'];
 const stages = ['queued', 'downloading', 'staged', 'transferring', 'verified', 'installing', ...terminal];
 const faults = ['', 'corrupt_first_chunk', 'unavailable'];
+const activationCommitted = stage => stage === 'verified' || stage === 'installing';
 
 function version(value) {
     if (typeof value !== 'string' || /[^0-9.]/.test(value) ||
@@ -134,6 +135,7 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
     function cancel(gateway, id) {
         const job = identifier(id, 32) && assignmentFor(id);
         check(job && job.gateway === gateway, 'Unknown firmware assignment', 404);
+        check(!activationCommitted(job.stage), 'Firmware activation already committed', 409);
         if (active(job.stage)) run('UPDATE fuota_assignments SET cancelled=1 WHERE id=?', id);
         return assignmentFor(id);
     }
@@ -161,8 +163,11 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
                         ['verified', 'installing'].includes(job.stage) || lateResult) &&
                     (report.stage !== 'confirmed' || (report.running_version === release.version && report.bytes === release.size)) &&
                     (report.stage !== 'rolled_back' || report.running_version === job.source)) {
-                    run('UPDATE fuota_assignments SET stage=?,sequence=?,report=? WHERE id=?',
-                        report.stage, report.sequence, encoded, job.id);
+                    // A cancellation may cross the activation command while
+                    // the Gateway is still reporting earlier phases.
+                    const cancelled = activationCommitted(report.stage) ? 0 : job.cancelled;
+                    run('UPDATE fuota_assignments SET stage=?,sequence=?,report=?,cancelled=? WHERE id=?',
+                        report.stage, report.sequence, encoded, cancelled, job.id);
                     receipt = { id: job.id, sequence: report.sequence };
                 }
             }
@@ -193,8 +198,9 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
         check(ids.length === 1 && identifier(ids[0], 32) && indexes.length === 1 &&
             /^(0|[1-9][0-9]{0,3})$/.test(indexes[0]), 'Invalid firmware chunk selector');
         const job = assignmentFor(ids[0]);
-        check(approved(gateway) && job?.gateway === gateway && active(job.stage) && !job.cancelled &&
+        check(approved(gateway) && job?.gateway === gateway && active(job.stage) &&
             registered(gateway, job.device, job.generation), 'Firmware assignment unavailable', 404);
+        check(!job.cancelled, 'Firmware assignment cancelled', 410);
         check(job.fault !== 'unavailable', 'Injected sensor firmware outage', 503);
         const release = releaseFor(job.release);
         const start = Number(indexes[0]) * chunkSize;
@@ -202,8 +208,9 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
         const length = Math.min(chunkSize, release.size - start);
         const bytes = await withFile(store.filePath(release.file), handle => readSlice(handle, start, length));
         const current = assignmentFor(job.id);
-        check(approved(gateway) && active(current.stage) && !current.cancelled && registered(gateway, job.device, job.generation),
+        check(approved(gateway) && current && active(current.stage) && registered(gateway, job.device, job.generation),
             'Firmware assignment unavailable', 404);
+        check(!current.cancelled, 'Firmware assignment cancelled', 410);
         if (!start && job.fault === 'corrupt_first_chunk') bytes[0] ^= 1;
         res.writeHead(206, { 'content-type': 'application/octet-stream', 'content-length': length,
             'content-range': `bytes ${start}-${start + length - 1}/${release.size}`, 'cache-control': 'no-store' });

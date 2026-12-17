@@ -101,7 +101,8 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     assert.deepEqual(response.bytes.subarray(1), image.subarray(1, 16384));
     service.cancel(gateway, retry.id);
     assert.equal(heartbeat().assignments[0].cancelled, true);
-    await assert.rejects(service.sendChunk(gateway, query(retry.id, 0), sink), { status: 404 });
+    await assert.rejects(service.sendChunk(otherGateway, query(retry.id, 0), sink), { status: 404 });
+    await assert.rejects(service.sendChunk(gateway, query(retry.id, 0), sink), { status: 410 });
     assert.equal(heartbeat({ id: retry.id, sequence: 1, stage: 'cancelled', bytes: 0 }).receipt.id, retry.id);
 
     const offline = { ...input, id: 'ad'.repeat(16), fault: 'unavailable' };
@@ -109,4 +110,16 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     await assert.rejects(service.sendChunk(gateway, query(offline.id, 0), sink), { status: 503 });
     assert.equal(heartbeat().assignments[0].id, offline.id);
     assert.equal(service.assignments(gateway)[0].stage, 'queued');
+
+    // The Gateway may have activated the image before the portal receives
+    // the verification report or the Gateway sees the cancellation.
+    assert.equal(heartbeat({ id: offline.id, sequence: 1, stage: 'transferring', bytes: 0 }).receipt.sequence, 1);
+    assert.equal(service.cancel(gateway, offline.id).cancelled, 1);
+    assert.equal(heartbeat({ id: offline.id, sequence: 2, stage: 'verified', bytes: image.length }).receipt.sequence, 2);
+    assert.equal(heartbeat().assignments[0].cancelled, false);
+    assert.throws(() => service.cancel(gateway, offline.id), { status: 409 });
+    assert.equal(heartbeat({ id: offline.id, sequence: 3, stage: 'installing', bytes: image.length }).receipt.sequence, 3);
+    assert.throws(() => service.cancel(gateway, offline.id), { status: 409 });
+    assert.equal(heartbeat({ ...report, id: offline.id, sequence: 4 }).receipt.sequence, 4);
+    assert.equal(service.cancel(gateway, offline.id).stage, 'confirmed');
 });
