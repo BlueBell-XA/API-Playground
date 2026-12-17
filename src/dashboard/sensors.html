@@ -35,7 +35,7 @@
             <option value="">Gateway</option>
             <option v-for="sensor in remoteTargets" :key="sensor.device" :value="sensor.device">{{ sensor.serial }} · generation {{ sensor.generation }}</option>
           </select></label>
-          <label>Command <select v-model="remoteAction">
+          <label>Command <select v-model="remoteAction" @change="prepareConfiguration">
             <option v-for="action in remoteActions" :key="action[0]" :value="action[0]">{{ action[1] }}</option>
           </select></label>
           <label>Expires in minutes <input v-model.number="remoteExpiry" type="number" min="1" max="10080" required></label>
@@ -43,12 +43,18 @@
           <fieldset v-if="remoteAction === 'gateway.configure'">
             <legend>Gateway settings</legend>
             <label>Operational telemetry interval (s) <input v-model.number="gatewaySettings.metrics_interval_s" type="number" min="60" max="3600" required></label>
-            <label><input v-model="gatewaySettings.sound_startup" type="checkbox"> Startup sound</label>
-            <label><input v-model="gatewaySettings.sound_button" type="checkbox"> Button sound</label>
-            <label><input v-model="gatewaySettings.sound_alerts" type="checkbox"> Alert sounds</label>
+            <label v-for="[key, label] in gatewaySounds" :key="key">{{ label }}
+              <select v-model="gatewaySettings[key]" required>
+                <option disabled value="">Select</option>
+                <option :value="true">On</option>
+                <option :value="false">Off</option>
+              </select>
+            </label>
+            <p v-if="!gatewaySettingsKnown">Run Read configuration to retrieve the confirmed settings, or enter all settings here.</p>
           </fieldset>
           <fieldset v-if="remoteAction === 'sensor.configure'">
             <legend>Sensor settings</legend>
+            <p v-if="!sensorSettingsKnown">Run Read configuration to retrieve the confirmed settings, or enter the complete configuration here. Empty threshold and product settings are cleared.</p>
             <label>Reporting interval (s) <input v-model.number="sensorSettings.interval" type="number" min="10" max="86400" required></label>
             <label>Threshold field ID <input v-model.number="sensorSettings.field" type="number" min="1" max="255"></label>
             <template v-if="sensorSettings.field">
@@ -124,8 +130,9 @@ export default {
     data:()=>({ live:true, state:{enabled:false,sensors:[],schemas:[],gateways:[],operations:[],readings:[]}, gateways:[],
         assignment:{device:'',gateway:'',asset:'',schema:1}, remoteGateway:'', remoteTarget:'', remoteAction:'gateway.status',
         remote:{gateway:null,inventory:[],commands:[],metrics:[]}, remoteExpiry:60, remoteSlot:0, firmwareVersion:'',
-        gatewaySettings:{metrics_interval_s:120,sound_startup:true,sound_button:true,sound_alerts:true},
-        sensorSettings:{interval:300,field:'',low:'',high:'',settings:[{id:'',value:''},{id:'',value:''}]} }),
+        gatewaySounds:[['sound_startup','Startup sound'],['sound_button','Button sound'],['sound_alerts','Alert sounds']],
+        gatewaySettings:{}, gatewaySettingsKnown:false,
+        sensorSettings:{}, sensorSettingsKnown:false }),
     computed:{
         remoteTargets() {
             return this.state.sensors.filter(sensor => sensor.gateway === this.remoteGateway &&
@@ -169,6 +176,33 @@ export default {
             const gateway = this.remoteGateway
             const data = await request('/remote-management/' + gateway)
             if (this.remoteGateway === gateway) this.remote = data
+        },
+        prepareConfiguration() {
+            if (this.remoteAction === 'sensor.configure') {
+                const target = this.remoteTargets.find(sensor => sensor.device === this.remoteTarget)
+                const settings = this.remote.inventory.find(sensor => sensor.device === target?.device &&
+                    sensor.generation === target.generation)?.configuration
+                this.sensorSettingsKnown = Boolean(settings)
+                this.sensorSettings = { interval: settings?.interval_s ?? '', field: settings?.threshold?.field ?? '',
+                    low: settings?.threshold?.low ?? '', high: settings?.threshold?.high ?? '',
+                    settings: [0, 1].map(index => ({
+                        id: settings?.settings?.[index]?.id ?? '', value: settings?.settings?.[index]?.value ?? ''
+                    })) }
+                return
+            }
+            if (this.remoteAction !== 'gateway.configure') return
+            const applied = this.remote.gateway.applied
+            const flags = this.gatewaySounds.map(([key]) => key)
+            const result = this.remote.commands.find(({ type, state, report }) => {
+                const value = report?.result
+                return (type === 'gateway.configuration' || type === 'gateway.configure') &&
+                    state === 'completed' && report?.error === 'none' && value?.applied_version === applied &&
+                    Number.isInteger(value.metrics_interval_s) && value.metrics_interval_s >= 60 &&
+                    value.metrics_interval_s <= 3600 && flags.every(key => typeof value[key] === 'boolean')
+            })?.report.result
+            this.gatewaySettingsKnown = Boolean(result)
+            this.gatewaySettings = { metrics_interval_s: result?.metrics_interval_s ?? '',
+                ...Object.fromEntries(flags.map(key => [key, result?.[key] ?? ''])) }
         },
         async toggleRemote() {
             await this.act(async()=>{ await request('/remote-management/config','PUT',{enabled:!this.state.remote_enabled}); await this.load() }, 'Remote management updated')
