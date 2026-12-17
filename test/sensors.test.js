@@ -358,13 +358,26 @@ test('sensor configuration targets an authorised credential generation and retai
     }
     const pending = f.service.remote.view(gateway);
     assert.ok(!pending.commands.some(entry => entry.id === command.id));
-    assert.deepEqual(pending.inventory, [{ ...target, requested: 1, applied: 0, interval: null }]);
+    assert.deepEqual(pending.inventory, [{ ...target, requested: 1, applied: 0, interval: null, configuration: null }]);
 
     const inventory = { ...target, management_requested_version: 1,
         management_applied_version: 1, management_applied_interval_s: 300 };
     f.service.heartbeat(gateway, { version: 1 }, { ...managementEnvelope(command.id), sensor_sync: { inventory } });
-    assert.deepEqual(f.service.remote.view(gateway).inventory[0],
-        { ...target, requested: 1, applied: 1, interval: 300 });
+    const confirmed = { ...target, requested: 1, applied: 1, interval: 300 };
+    const view = () => f.service.remote.view(gateway).inventory[0];
+    assert.deepEqual(view(), { ...confirmed, configuration: null });
+    const upload = report => f.service.remote.results(gateway, { version: 1, command_results: [report] });
+    upload(commandResult(command.id, 'completed', '00000001'));
+    assert.deepEqual(view(), { ...confirmed, configuration: input.arguments });
+    const read = f.service.remote.enqueue(gateway, { type: 'sensor.configuration', target });
+    upload(commandResult(read.id, 'completed', '000000010000012c02fffffffb0000001901fffffffe02ffffffff'));
+    assert.deepEqual(view(), { ...confirmed, configuration: {
+        interval_s: 300, threshold: { field: 2, low: -5, high: 25 },
+        settings: [{ id: 1, value: -2 }, { id: 2, value: -1 }]
+    } });
+    f.service.heartbeat(gateway, { version: 1 }, { ...managementEnvelope(read.id),
+        sensor_sync: { inventory: { ...inventory, management_requested_version: 2, management_applied_version: 2 } } });
+    assert.equal(view().configuration, null);
     f.service.revoke(device);
     assert.deepEqual(f.service.remote.view(gateway).inventory, []);
     assert.throws(() => f.service.remote.enqueue(gateway, input), /active/);

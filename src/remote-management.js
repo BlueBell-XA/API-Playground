@@ -267,6 +267,36 @@ function createRemoteManagement({ get, all, run, factory, approved, now = () => 
         return { gateway_receipt: sample.id };
     }
 
+    function confirmedSensorSettings(gateway, device, generation, applied) {
+        if (!applied) return null;
+        const version = applied.toString(16).padStart(8, '0');
+        const row = get(`SELECT command, json_extract(report, '$.result') AS result FROM remote_commands
+            WHERE gateway=? AND target=? AND generation=? AND state='completed' AND json_extract(report, '$.error')='none'
+            AND ((revision=? AND json_extract(report, '$.result')=?)
+                OR (json_extract(command, '$.type')='sensor.configuration' AND substr(json_extract(report, '$.result'),1,8)=?))
+            ORDER BY id DESC LIMIT 1`, gateway, device, generation, applied, version, version);
+        if (!row) return null;
+        const command = JSON.parse(row.command);
+        if (command.type === 'sensor.configure') {
+            const { version: confirmed, ...settings } = command.parameters.arguments;
+            return confirmed === applied ? settings : null;
+        }
+        // V2 configuration uses a big-endian header, optional threshold and sorted product settings.
+        const bytes = Buffer.from(row.result, 'hex');
+        if (![17, 22, 27].includes(bytes.length)) return null;
+        const interval = bytes.readUInt32BE(4);
+        const field = bytes[8], low = bytes.readInt32BE(9), high = bytes.readInt32BE(13);
+        if (!integer(interval, 10, 86400) || (field ? low > high : low !== 0 || high !== 0)) return null;
+        const settings = [];
+        for (let offset = 17, previous = 0; offset < bytes.length; offset += 5) {
+            const id = bytes[offset];
+            if (id <= previous) return null;
+            settings.push({ id, value: bytes.readInt32BE(offset + 1) });
+            previous = id;
+        }
+        return { interval_s: interval, ...(field ? { threshold: { field, low, high } } : {}), settings };
+    }
+
     function view(gateway) {
         authorise(gateway);
         const status = stateFor(gateway);
@@ -283,8 +313,10 @@ function createRemoteManagement({ get, all, run, factory, approved, now = () => 
             })
             .map(({ device, generation }) => {
                 const observed = inventoryFor(gateway, device, generation);
+                const applied = observed?.applied ?? 0;
                 return { device, generation, requested: requestedVersion(device, generation, observed),
-                    applied: observed?.applied ?? 0, interval: observed?.interval ?? null };
+                    applied, interval: observed?.interval ?? null,
+                    configuration: confirmedSensorSettings(gateway, device, generation, applied) };
             });
         return { enabled: enabled(), gateway: status ? { ...status, requested: requestedVersion('', 0, status) } : null,
             firmware_version: firmwareFor(gateway), inventory,
