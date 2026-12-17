@@ -60,6 +60,8 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     service.observe(gateway, { ...inventory, fuota_profile: 'expander' });
     assert.throws(() => service.assign(gateway, input), { status: 409 });
     service.observe(gateway, { ...inventory, fuota_profile: 'direct' });
+    assert.deepEqual(service.observations().map(({ gateway: owner, device: observed, generation: gen, profile, version }) =>
+        [owner, observed, gen, profile, version]), [[gateway, device, generation, 'direct', '0.3.0']]);
     assert.throws(() => service.assign(otherGateway, input), { status: 409 });
     assert.equal(service.assign(gateway, input).stage, 'queued');
     assert.equal(service.assign(gateway, input).id, id);

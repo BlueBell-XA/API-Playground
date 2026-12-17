@@ -106,12 +106,14 @@
             <option value="">Select a release</option>
             <option v-for="release in sensorFirmwareChoices" :key="release.id" :value="release.id">{{ release.version }} · {{ release.profile }}</option>
           </select></label>
-          <button :disabled="busy || !state.enabled">Queue sensor update</button>
+          <p v-if="sensorFirmwareTarget && !sensorFirmwareChoices.length">No compatible upgrade for the confirmed sensor firmware.</p>
+          <button :disabled="busy || !state.enabled || !sensorFirmwareChoices.some(release => release.id === sensorFirmwareRelease)">Queue sensor update</button>
         </form>
         <article v-for="job in sensorFirmwareJobs" :key="job.id">
-          <p>{{ job.device }} · {{ job.report?.reason === 'confirmation_timeout' ? 'Confirmation timed out' : job.stage }} · running {{ job.report?.running_version || job.observed_version || job.source }} · target {{ job.version }}</p>
+          <p>{{ job.device }} · {{ job.report?.reason === 'confirmation_timeout' ? 'Confirmation timed out' : job.stage }} · running {{ job.observed_version || job.report?.running_version || job.source }} · target {{ job.version }}</p>
+          <p v-if="job.observed_version && job.report?.running_version && job.report.running_version !== job.observed_version">Update reported {{ job.report.running_version }}</p>
           <progress :value="job.progress_bytes ?? job.report?.bytes ?? 0" :max="job.size" :aria-label="'Image bytes for ' + job.device"></progress>
-          <button v-if="!job.cancelled && !['confirmed','failed','rolled_back','cancelled'].includes(job.stage)"
+          <button v-if="!job.cancelled && ['queued','downloading','staged','transferring'].includes(job.stage)"
             :disabled="busy" @click="cancelSensorFirmware(job)">Cancel update</button>
           <span v-else-if="job.cancelled && !['confirmed','failed','rolled_back','cancelled'].includes(job.stage)">Cancellation pending</span>
         </article>
@@ -176,8 +178,15 @@ export default {
     computed:{
         sensorFirmwareChoices() {
             const sensor = this.remoteTargets.find(item => item.device === this.sensorFirmwareTarget)
-            return sensor ? this.sensorFirmwareReleases.filter(release => release.product === sensor.product &&
-                release.hw === sensor.hardware_revision) : []
+            if (!sensor?.firmware) return []
+            const running = sensor.firmware.version.split('.').map(Number)
+            return this.sensorFirmwareReleases.filter(release => {
+                if (release.product !== sensor.product || release.hw !== sensor.hardware_revision ||
+                    release.profile !== sensor.firmware.profile) return false
+                const target = release.version.split('.').map(Number)
+                const difference = target.findIndex((part, index) => part !== running[index])
+                return difference >= 0 && target[difference] > running[difference]
+            })
         },
         remoteTargets() {
             return this.state.sensors.filter(sensor => sensor.gateway === this.remoteGateway &&

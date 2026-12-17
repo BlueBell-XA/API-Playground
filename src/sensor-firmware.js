@@ -218,6 +218,10 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
     }
 
     return { addRelease, assign, cancel, observe, heartbeat, sendChunk,
+        observations: () => all(`SELECT o.gateway, o.device, o.generation, o.profile, o.version
+            FROM fuota_observed o JOIN registrations r
+                ON r.gateway=o.gateway AND r.device=o.device AND r.generation=o.generation
+            WHERE o.profile IN ('direct','expander')`),
         releases: () => all('SELECT * FROM fuota_releases ORDER BY rowid DESC'),
         assignments: gateway => all(`SELECT j.*, r.version, r.size, o.version AS observed_version, p.bytes AS progress_bytes
             FROM fuota_assignments j JOIN fuota_releases r ON r.id=j.release

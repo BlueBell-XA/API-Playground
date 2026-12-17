@@ -297,7 +297,13 @@ function createSensorService(store, config) {
     }
     function publicFactory(item) { const { factory_key, ...visible } = item; return visible; }
     function view() {
-        return { enabled: enabled(), remote_enabled: remote.enabled(), sensors: all('SELECT data FROM factory ORDER BY serial').map(decode).map(publicFactory),
+        const key = item => [item.gateway, item.device, item.generation].join('/');
+        const observations = new Map(firmware.observations().map(item => [key(item), item]));
+        const sensors = all('SELECT data FROM factory ORDER BY serial').map(decode).map(publicFactory).map(sensor => {
+            const observed = sensor.status === 'authorised' && observations.get(key(sensor));
+            return observed ? { ...sensor, firmware: { version: observed.version, profile: observed.profile } } : sensor;
+        });
+        return { enabled: enabled(), remote_enabled: remote.enabled(), sensors,
             schemas: all('SELECT data FROM schemas ORDER BY product,version').map(decode),
             operations: all('SELECT id,gateway,state,data FROM operations ORDER BY sequence DESC LIMIT 100').map(row => {
                 const operation = JSON.parse(row.data); return { id: row.id, gateway: row.gateway, state: row.state, type: operation.type, device: operation.device ?? null };
