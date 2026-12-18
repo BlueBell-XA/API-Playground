@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'stage5-fuota-*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+']
 
 permissions:
   contents: read
@@ -109,11 +109,8 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version="$GITHUB_REF_NAME"
-          if [[ "$version" == v* ]]; then
-            version="${version#v}"
-            test "$version" = "$(node -p 'require("./package.json").version')"
-          fi
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" = "$(node -p 'require("./package.json").version')"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           for arch in amd64 arm64; do
             docker load -i "images/image-$arch/image.tar"
@@ -153,7 +150,7 @@ jobs:
   release:
     name: Promote latest and publish GitHub release
     needs: [publish, anonymous]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
