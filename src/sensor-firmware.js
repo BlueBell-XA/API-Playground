@@ -15,6 +15,8 @@ const terminal = ['confirmed', 'failed', 'rolled_back', 'cancelled'];
 const stages = ['queued', 'downloading', 'staged', 'transferring', 'verified', 'installing', ...terminal];
 const faults = ['', 'corrupt_first_chunk', 'unavailable'];
 const activationCommitted = stage => stage === 'verified' || stage === 'installing';
+const firmwareResult = stage => stage === 'confirmed' || stage === 'rolled_back';
+const sensorCounter = value => identifier(value, 16) && value !== '0000000000000000';
 
 function version(value) {
     if (typeof value !== 'string' || /[^0-9.]/.test(value) ||
@@ -38,7 +40,7 @@ function installFirmware(db) {
             UNIQUE(product,hw,profile,version));
         CREATE TABLE IF NOT EXISTS fuota_observed (
             gateway TEXT NOT NULL, device TEXT NOT NULL, generation INTEGER NOT NULL,
-            profile TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(gateway,device,generation));
+            profile TEXT NOT NULL, version TEXT NOT NULL, sensor_counter TEXT, PRIMARY KEY(gateway,device,generation));
         CREATE TABLE IF NOT EXISTS fuota_assignments (
             id TEXT PRIMARY KEY, gateway TEXT NOT NULL, device TEXT NOT NULL, generation INTEGER NOT NULL,
             release TEXT NOT NULL REFERENCES fuota_releases(id), source TEXT NOT NULL,
@@ -49,6 +51,8 @@ function installFirmware(db) {
         CREATE INDEX IF NOT EXISTS fuota_assignments_gateway ON fuota_assignments(gateway,stage);
         CREATE UNIQUE INDEX IF NOT EXISTS fuota_one_active ON fuota_assignments(gateway,device,generation)
             WHERE stage NOT IN ('confirmed','failed','rolled_back','cancelled');`);
+    if (!db.prepare('PRAGMA table_info(fuota_observed)').all().some(column => column.name === 'sensor_counter'))
+        db.exec('ALTER TABLE fuota_observed ADD COLUMN sensor_counter TEXT');
 }
 
 function createSensorFirmware({ get, all, run, transaction, factory, store }) {
@@ -99,9 +103,12 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
         if (!sensor || inventory.product !== sensor.product || inventory.hardware_revision !== sensor.hardware_revision ||
             !version(inventory.running_firmware)) return;
         const profile = ['direct', 'expander'].includes(inventory.fuota_profile) ? inventory.fuota_profile : '';
-        run(`INSERT INTO fuota_observed VALUES(?,?,?,?,?) ON CONFLICT(gateway,device,generation)
-            DO UPDATE SET profile=excluded.profile,version=excluded.version`, gateway, inventory.device, inventory.generation,
-            profile, inventory.running_firmware);
+        const counter = sensorCounter(inventory.sensor_status_counter) ? inventory.sensor_status_counter : null;
+        run(`INSERT INTO fuota_observed (gateway,device,generation,profile,version,sensor_counter) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(gateway,device,generation) DO UPDATE SET profile=excluded.profile,version=excluded.version,
+                sensor_counter=excluded.sensor_counter
+            WHERE fuota_observed.sensor_counter IS NULL OR excluded.sensor_counter > fuota_observed.sensor_counter`,
+            gateway, inventory.device, inventory.generation, profile, inventory.running_firmware, counter);
     }
 
     function assign(gateway, input) {
@@ -147,12 +154,13 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
         if (identifier(report?.id, 32) && integer(report.sequence, 1, 0xffffffff) && stages.includes(report.stage) &&
             report.stage !== 'queued' && integer(report.bytes, 0, maxImageSize) &&
             (report.running_version == null || version(report.running_version)) &&
+            (report.sensor_counter === undefined || (firmwareResult(report.stage) && sensorCounter(report.sensor_counter))) &&
             (report.reason === undefined || (report.stage === 'failed' && ['confirmation_timeout', 'sensor_power'].includes(report.reason)))) {
             const job = assignmentFor(report.id);
             if (job?.gateway === gateway) {
                 const release = releaseFor(job.release);
                 const encoded = JSON.stringify({ stage: report.stage, bytes: report.bytes,
-                    running_version: report.running_version ?? null, reason: report.reason });
+                    running_version: report.running_version ?? null, reason: report.reason, sensor_counter: report.sensor_counter });
                 const lateResult = job.stage === 'failed' &&
                     JSON.parse(job.report)?.reason === 'confirmation_timeout' &&
                     ['confirmed', 'rolled_back', 'failed'].includes(report.stage) && report.reason === undefined;
@@ -169,6 +177,13 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
                     const cancelled = activationCommitted(report.stage) ? 0 : job.cancelled;
                     run('UPDATE fuota_assignments SET stage=?,sequence=?,report=?,cancelled=? WHERE id=?',
                         report.stage, report.sequence, encoded, cancelled, job.id);
+                    if (report.sensor_counter && registered(gateway, job.device, job.generation)) {
+                        run(`UPDATE fuota_observed SET version=?,sensor_counter=?
+                            WHERE gateway=? AND device=? AND generation=? AND profile=?
+                            AND (sensor_counter IS NULL OR sensor_counter < ?)`,
+                            report.running_version, report.sensor_counter, gateway, job.device, job.generation,
+                            release.profile, report.sensor_counter);
+                    }
                     receipt = { id: job.id, sequence: report.sequence };
                 }
             }

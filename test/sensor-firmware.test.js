@@ -15,6 +15,8 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     const db = new DatabaseSync(':memory:');
     t.after(() => db.close());
     db.exec('CREATE TABLE registrations(gateway TEXT, device TEXT, generation INTEGER)');
+    db.exec(`CREATE TABLE fuota_observed (gateway TEXT, device TEXT, generation INTEGER, profile TEXT, version TEXT,
+        PRIMARY KEY(gateway,device,generation))`);
     installFirmware(db);
     const gateway = '01'.repeat(32), otherGateway = '02'.repeat(32);
     const device = '02aabbccddee', generation = 9;
@@ -135,6 +137,20 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     assert.equal(heartbeat({ id: power.id, sequence: 1, stage: 'transferring', bytes: 0 }).receipt.sequence, 1);
     assert.equal(heartbeat({ ...powerFailure, sequence: 2 }).receipt.sequence, 2);
     assert.equal(service.assignments(gateway)[0].report.reason, 'sensor_power');
+
+    const ordered = { ...input, id: 'af'.repeat(16) };
+    service.observe(gateway, { ...inventory, fuota_profile: 'direct', sensor_status_counter: '0000000000000005' });
+    service.assign(gateway, ordered);
+    assert.equal(heartbeat({ id: ordered.id, sequence: 1, stage: 'verified', bytes: image.length }).receipt.sequence, 1);
+    const confirmed = { id: ordered.id, sequence: 2, stage: 'confirmed', bytes: image.length,
+        running_version: '0.3.1', sensor_counter: '000000000000000a' };
+    assert.equal(heartbeat(confirmed).receipt.sequence, 2);
+    assert.equal(heartbeat(confirmed).receipt.sequence, 2);
+    service.observe(gateway, { ...inventory, fuota_profile: 'direct', sensor_status_counter: '0000000000000006' });
+    assert.equal(service.observations()[0].version, '0.3.1');
+    assert.throws(() => service.assign(gateway, { ...input, id: 'ba'.repeat(16) }), { status: 409 });
+    service.observe(gateway, { ...inventory, fuota_profile: 'direct', sensor_status_counter: '000000000000000b' });
+    assert.equal(service.observations()[0].version, '0.3.0');
 
     const fleet = Array.from({ length: 17 }, (_, index) => ({
         ...input, device: `02${index.toString(16).padStart(10, '0')}`,
