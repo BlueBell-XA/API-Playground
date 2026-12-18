@@ -78,13 +78,14 @@ async function deviceLogin() {
 
 async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
     const device = factory.device;
-    const heartbeat = async envelope => {
-        const response = await request('/api/heartbeat', { method: 'POST', body: JSON.stringify(envelope),
+    const gatewayPost = async (path, envelope) => {
+        const response = await request(path, { method: 'POST', body: JSON.stringify(envelope),
             headers: { 'x-api-key': '', authorization: 'Bearer ' + deviceToken, 'content-type': 'application/json' } });
         const payload = await response.json();
-        assert.equal(response.status, 200, JSON.stringify(payload));
+        assert.equal(response.status, 200, path + ' ' + JSON.stringify(payload));
         return payload;
     };
+    const heartbeat = envelope => gatewayPost('/api/heartbeat', envelope);
     const sync = sensor_sync => heartbeat({ sensor_sync: { version: 1, ...sensor_sync } });
     const window = randomBytes(16).toString('hex');
     const pair = message => sync({ pairing: { route: 'lora', window, message: message.toString('hex') } });
@@ -178,19 +179,49 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
     // The caller replaces both containers while retaining the disposable data volume.
     return async () => {
         assert.deepEqual((await exchange()).assignments, firstOffer);
-        for (let index = 1; index < offer.chunkCount; index++) pieces.push(await chunk(index));
+        const managementPath = '/remote-management/' + deviceId;
+        await manage('/remote-management/config', 'PUT', { enabled: true });
+        const managementSession = { version: 1, storage_ready: true, accepted_through: '0000000000000000',
+            requested_version: 0, applied_version: 0, config_error: 'none' };
+        assert.equal((await heartbeat({ management: managementSession })).management.result_upload, true);
+        const command = await manage(managementPath + '/commands', 'POST', { type: 'gateway.status' });
+        const duringDownload = await heartbeat({
+            management: managementSession,
+            sensor_firmware: { version: 1, report: { id, sequence: 1, stage: 'downloading', bytes: pieces[0].length } }
+        });
+        assert.equal(duringDownload.management.result_upload, true);
+        assert.deepEqual(duringDownload.commands.map(item => item.id), [command.id]);
+        assert.deepEqual(duringDownload.sensor_firmware.receipt, { id, sequence: 1 });
+        assert.deepEqual(duringDownload.sensor_firmware.assignments, firstOffer);
+        const reading = { device, generation: registration.generation, counter: '6', binding: registration.binding,
+            product: factory.product, schema: 1, rssi_dbm: -67, observed_utc: null, status: 'decoded',
+            fields: [{ id: 257, kind: 0, unit: 1, quality: 0, value: 2616 }] };
+        const commandResult = { id: command.id, state: 'completed', error: 'none', attempts: 1, phases: 22,
+            result: { ppp: true, faults: 0 } };
+        // Exercise the same authenticated Gateway on all three ingress routes
+        // while the assignment remains in its download phase.
+        const [nextBytes, telemetry, management] = await Promise.all([
+            chunk(offer.chunkCount > 1 ? 1 : 0),
+            gatewayPost('/api/telemetry', { version: 1, data_loss_total: '0', records: [reading] }),
+            gatewayPost('/api/command-results', { version: 1, command_results: [commandResult] })
+        ]);
+        assert.deepEqual(telemetry, { version: 1, receipts: [{ device, generation: registration.generation, counter: '6' }] });
+        assert.deepEqual(management, { version: 1, receipts: [{ id: command.id, state: 'completed' }] });
+        assert.equal((await manage(managementPath)).commands[0].state, 'completed');
+        if (offer.chunkCount > 1) pieces.push(nextBytes);
+        for (let index = 2; index < offer.chunkCount; index++) pieces.push(await chunk(index));
         assert.deepEqual(Buffer.concat(pieces), image);
-        const verified = { id, sequence: 1, stage: 'verified', bytes: image.length };
-        const confirmed = { ...verified, sequence: 2, stage: 'confirmed', running_version: '0.3.1',
-            sensor_counter: '0000000000000006' };
-        assert.deepEqual((await exchange(verified)).receipt, { id, sequence: 1 });
+        const verified = { id, sequence: 2, stage: 'verified', bytes: image.length };
+        const confirmed = { ...verified, sequence: 3, stage: 'confirmed', running_version: '0.3.1',
+            sensor_counter: '0000000000000007' };
+        assert.deepEqual((await exchange(verified)).receipt, { id, sequence: 2 });
         for (let replay = 0; replay < 2; replay++) {
             const reply = await exchange(confirmed);
-            assert.deepEqual(reply.receipt, { id, sequence: 2 });
+            assert.deepEqual(reply.receipt, { id, sequence: 3 });
             assert.deepEqual(reply.assignments, []);
         }
         assert.equal((await manage(assignmentPath))[0].stage, 'confirmed');
-        console.log(`Sensor firmware acceptance passed: outage, corruption, cancellation and a clean retry of ${offer.chunkCount} chunks across container replacement.`);
+        console.log(`Sensor firmware acceptance passed: outage, corruption, cancellation, concurrent telemetry and management, and a clean retry of ${offer.chunkCount} chunks across container replacement.`);
     };
 }
 
