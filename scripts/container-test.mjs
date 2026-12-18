@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { mkdtemp, copyFile, rm } from 'node:fs/promises';
+import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { mkdtemp, copyFile, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,7 +26,9 @@ const env = {
     NODE_RED_CREDENTIAL_SECRET: token(),
     API_KEY: token(),
     CLOUDFLARE_TUNNEL_TOKEN: token(),
+    ADMIN_BIND: '127.0.0.1',
     ADMIN_PORT: process.env.TEST_ADMIN_PORT || '28880',
+    API_BIND: '127.0.0.1',
     API_PORT: process.env.TEST_API_PORT || '28881',
     API_AUTH_ENABLED: 'true',
     MAX_REQUEST_BYTES: '8192'
@@ -72,6 +74,87 @@ async function deviceLogin() {
     const result = await verified.json();
     assert.equal(verified.status, 200, JSON.stringify(result));
     return result.access_token;
+}
+
+async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
+    const device = factory.device;
+    const heartbeat = async envelope => {
+        const response = await request('/api/heartbeat', { method: 'POST', body: JSON.stringify(envelope),
+            headers: { 'x-api-key': '', authorization: 'Bearer ' + deviceToken, 'content-type': 'application/json' } });
+        const payload = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(payload));
+        return payload;
+    };
+    const sync = sensor_sync => heartbeat({ sensor_sync: { version: 1, ...sensor_sync } });
+    const window = randomBytes(16).toString('hex');
+    const pair = message => sync({ pairing: { route: 'lora', window, message: message.toString('hex') } });
+    const ack = operation => sync({ result: { id: operation.id, state: 'applied' } });
+    await manage('/sensor-schemas', 'POST', { type: 'schema', product: factory.product, schema: 1, length: 2,
+        fields: [{ id: 257, kind: 0, unit: 1, bit: 0, bits: 16, order: 1, signed: 0,
+            scale: 1, offset: 0, divisor: 1, min: 150, max: 40000, unavailable: 65535 }] });
+    await manage('/sensors/' + device + '/assignment', 'PUT', { gateway: deviceId, asset: 'container-fixture', schema: 1 });
+    const schema = (await sync()).sensor_sync.operation;
+    assert.equal(schema.type, 'schema');
+    await ack(schema);
+    const hello = Buffer.concat([Buffer.from([0x2e, 1]), Buffer.from(device, 'hex'), randomBytes(16)]);
+    const challenge = Buffer.from((await pair(hello)).sensor_sync.pairing.message, 'hex');
+    const context = Buffer.concat([Buffer.from('SMARTA/LORA/V2/'), Buffer.from([1]), challenge.subarray(2, 8),
+        challenge.subarray(24, 28), challenge.subarray(28, 44), challenge.subarray(44, 76),
+        challenge.subarray(8, 24), challenge.subarray(76, 92)]);
+    const mac = createHmac('sha256', Buffer.from(factory.candidate_key, 'hex')).update(context).digest().subarray(0, 16);
+    const proof = Buffer.concat([Buffer.from([0x2e, 3]), challenge.subarray(2, 24), mac]);
+    const registration = (await pair(proof)).sensor_sync.operation;
+    assert.equal(registration.type, 'pair');
+    await ack(registration);
+    await sync({ inventory: { device, generation: registration.generation, product: factory.product,
+        hardware_revision: factory.hardware_revision, running_firmware: '0.3.0', fuota_profile: 'direct',
+        sensor_status_counter: '0000000000000005' } });
+
+    const image = await readFile(imagePath);
+    const file = await manage('/files', 'POST', image, { 'content-type': 'application/octet-stream', 'x-file-name': 'radar-0.3.1.bin' });
+    const digest = createHash('sha256').update(image).digest('hex');
+    assert.equal(file.sha256, digest);
+    const release = await manage('/sensor-firmware/releases', 'POST', { file: file.id, product: factory.product,
+        hardware_revision: factory.hardware_revision, version: '0.3.1', fuota_profile: 'direct' });
+    const id = randomBytes(16).toString('hex');
+    const assignmentPath = '/sensor-firmware/' + deviceId + '/assignments';
+    assert.equal((await manage(assignmentPath, 'POST', { id, device, generation: registration.generation, release: release.id })).stage, 'queued');
+    const exchange = report => heartbeat({ sensor_firmware: { version: 1, report } }).then(body => body.sensor_firmware);
+    const firstOffer = (await exchange()).assignments;
+    assert.equal(firstOffer.length, 1);
+    const [offer] = firstOffer;
+    assert.deepEqual([offer.id, offer.sha256, offer.size], [id, digest, image.length]);
+    assert.equal(offer.chunkCount, Math.ceil(image.length / offer.chunkSize));
+    const chunkPath = index => '/api/sensor-firmware/chunk?' + new URLSearchParams({ assignment: id, index });
+    assert.equal((await request(chunkPath(0))).status, 403);
+    const chunk = async index => {
+        const response = await request(chunkPath(index), { headers: { 'x-api-key': '', authorization: 'Bearer ' + deviceToken } });
+        assert.equal(response.status, 206);
+        const start = index * offer.chunkSize;
+        const end = Math.min(start + offer.chunkSize, image.length);
+        assert.equal(response.headers.get('content-range'), `bytes ${start}-${end - 1}/${image.length}`);
+        assert.equal(response.headers.get('content-length'), String(end - start));
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        return Buffer.from(await response.arrayBuffer());
+    };
+    const pieces = [await chunk(0)];
+    // The caller replaces both containers while retaining the disposable data volume.
+    return async () => {
+        assert.deepEqual((await exchange()).assignments, firstOffer);
+        for (let index = 1; index < offer.chunkCount; index++) pieces.push(await chunk(index));
+        assert.deepEqual(Buffer.concat(pieces), image);
+        const verified = { id, sequence: 1, stage: 'verified', bytes: image.length };
+        const confirmed = { ...verified, sequence: 2, stage: 'confirmed', running_version: '0.3.1',
+            sensor_counter: '0000000000000006' };
+        assert.deepEqual((await exchange(verified)).receipt, { id, sequence: 1 });
+        for (let replay = 0; replay < 2; replay++) {
+            const reply = await exchange(confirmed);
+            assert.deepEqual(reply.receipt, { id, sequence: 2 });
+            assert.deepEqual(reply.assignments, []);
+        }
+        assert.equal((await manage(assignmentPath))[0].stage, 'confirmed');
+        console.log(`Sensor firmware acceptance passed: ${offer.chunkCount} exact chunks through packaged ingress across container replacement.`);
+    };
 }
 
 async function health(container, expected) {
@@ -212,6 +295,9 @@ try {
         headers: { 'x-api-key': '', authorization: 'Bearer ' + deviceToken, 'content-type': 'application/json' } });
     assert.equal(builtInHeartbeat.status, 200);
     assert.equal((await builtInHeartbeat.json()).sensor_sync.version, 1);
+    stage = 'sensor firmware upload and first ingress chunk';
+    const completeFirmwareTransfer = process.env.TEST_SENSOR_FIRMWARE_IMAGE &&
+        await prepareFirmwareTransfer(process.env.TEST_SENSOR_FIRMWARE_IMAGE, factoryRecord, deviceToken);
     stage = 'container replacement';
     compose('up', '-d', '--force-recreate', '--wait', '--wait-timeout', '90', '--pull', 'never', 'app', 'ingress');
     assert.notEqual(compose('ps', '-q', 'app'), app);
@@ -226,6 +312,10 @@ try {
     assert.equal(retainedFactory.factory_key, factoryRecord.candidate_key);
     assert.equal(retainedFactory.state, 'registered');
     assert.equal((await manage('/sensors')).enabled, true);
+    if (completeFirmwareTransfer) {
+        stage = 'sensor firmware ingress after container replacement';
+        await completeFirmwareTransfer();
+    }
     await manage('/sensors/config', 'PUT', { enabled: false });
     console.log('Container acceptance passed: standalone Compose, isolated ingress, early authentication, device provisioning, origin recovery, binary delivery and volume replacement.');
 } catch (error) {
