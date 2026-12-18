@@ -116,19 +116,56 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
     assert.equal(file.sha256, digest);
     const release = await manage('/sensor-firmware/releases', 'POST', { file: file.id, product: factory.product,
         hardware_revision: factory.hardware_revision, version: '0.3.1', fuota_profile: 'direct' });
-    const id = randomBytes(16).toString('hex');
     const assignmentPath = '/sensor-firmware/' + deviceId + '/assignments';
-    assert.equal((await manage(assignmentPath, 'POST', { id, device, generation: registration.generation, release: release.id })).stage, 'queued');
     const exchange = report => heartbeat({ sensor_firmware: { version: 1, report } }).then(body => body.sensor_firmware);
+    const chunkPath = (id, index) => '/api/sensor-firmware/chunk?' + new URLSearchParams({ assignment: id, index });
+    const fetchChunk = (id, index) => request(chunkPath(id, index), {
+        headers: { 'x-api-key': '', authorization: 'Bearer ' + deviceToken }
+    });
+    const assign = async (fault = '') => {
+        const id = randomBytes(16).toString('hex');
+        assert.equal((await manage(assignmentPath, 'POST', {
+            id, device, generation: registration.generation, release: release.id, fault
+        })).stage, 'queued');
+        return id;
+    };
+    const cancel = async id => {
+        assert.equal((await manage(assignmentPath + '/' + id + '/cancel', 'POST')).cancelled, 1);
+        const response = await fetchChunk(id, 0);
+        assert.equal(response.status, 410);
+        await response.arrayBuffer();
+        const receipt = await exchange({ id, sequence: 1, stage: 'cancelled', bytes: 0 });
+        assert.deepEqual(receipt.receipt, { id, sequence: 1 });
+        assert.deepEqual(receipt.assignments, []);
+    };
+
+    const outage = await assign('unavailable');
+    const unavailable = await fetchChunk(outage, 0);
+    assert.equal(unavailable.status, 503);
+    await unavailable.arrayBuffer();
+    assert.equal((await exchange()).assignments[0].id, outage);
+    await cancel(outage);
+
+    const corrupted = await assign('corrupt_first_chunk');
+    const [corruptOffer] = (await exchange()).assignments;
+    assert.deepEqual([corruptOffer.id, corruptOffer.sha256], [corrupted, digest]);
+    const corruptResponse = await fetchChunk(corrupted, 0);
+    assert.equal(corruptResponse.status, 206);
+    const flipped = Buffer.from(image.subarray(0, corruptOffer.chunkSize));
+    flipped[0] ^= 1;
+    assert.deepEqual(Buffer.from(await corruptResponse.arrayBuffer()), flipped);
+    await cancel(corrupted);
+
+    // Retry the stored release with a new assignment ID and no injected fault.
+    const id = await assign();
     const firstOffer = (await exchange()).assignments;
     assert.equal(firstOffer.length, 1);
     const [offer] = firstOffer;
     assert.deepEqual([offer.id, offer.sha256, offer.size], [id, digest, image.length]);
     assert.equal(offer.chunkCount, Math.ceil(image.length / offer.chunkSize));
-    const chunkPath = index => '/api/sensor-firmware/chunk?' + new URLSearchParams({ assignment: id, index });
-    assert.equal((await request(chunkPath(0))).status, 403);
+    assert.equal((await request(chunkPath(id, 0))).status, 403);
     const chunk = async index => {
-        const response = await request(chunkPath(index), { headers: { 'x-api-key': '', authorization: 'Bearer ' + deviceToken } });
+        const response = await fetchChunk(id, index);
         assert.equal(response.status, 206);
         const start = index * offer.chunkSize;
         const end = Math.min(start + offer.chunkSize, image.length);
@@ -153,7 +190,7 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
             assert.deepEqual(reply.assignments, []);
         }
         assert.equal((await manage(assignmentPath))[0].stage, 'confirmed');
-        console.log(`Sensor firmware acceptance passed: ${offer.chunkCount} exact chunks through packaged ingress across container replacement.`);
+        console.log(`Sensor firmware acceptance passed: outage, corruption, cancellation and a clean retry of ${offer.chunkCount} chunks across container replacement.`);
     };
 }
 
