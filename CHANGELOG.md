@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.0-rc.1
+
+- Add sensor firmware release upload, compatibility checks and per-sensor assignments.
+- Serve indexed firmware chunks to authenticated Gateways and record progress, confirmation, rollback and cancellation.
+- Exercise interrupted and corrupt deliveries, retries and concurrent telemetry and management through packaged ingress.
+
 ## 1.3.1
 
 - Prefill Gateway and sensor configuration from confirmed settings so a partial edit preserves the other fields.

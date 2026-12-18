@@ -14,6 +14,7 @@ const { after, before, test } = require('node:test');
 const { setTimeout: wait } = require('node:timers/promises');
 const { DatabaseSync } = require('node:sqlite');
 const devices = require('../src/devices');
+const { authenticator } = require('../src/sensors');
 
 const dir = join(__dirname, '..');
 const secret = () => randomBytes(24).toString('hex');
@@ -568,6 +569,134 @@ test('recovers pending Gateway commands and exact receipts after a full HTTP ser
         assert.equal(BigInt('0x' + later.id), BigInt('0x' + next.id) + 1n);
     } finally {
         await operation('/remote-management/config', 'PUT', { enabled: false });
+        await operation('/sensors/config', 'PUT', { enabled: false });
+    }
+});
+
+test('serves a radar release over authenticated HTTP and retains update receipts after restart', async () => {
+    const owner = makeDevice(), other = makeDevice();
+    await register(owner.id, { name: 'Firmware transfer fixture' });
+    await register(other.id, { name: 'Unassigned firmware fixture' });
+    const { access_token: token } = await login(owner);
+    const { access_token: otherToken } = await login(other);
+    const device = '02aabbccdd55';
+    const factoryKey = randomBytes(16).toString('hex');
+    const factoryPath = '/factory/sensors/' + device;
+    const factory = { device, serial: 'RADAR-FUOTA-HTTP', product: 257, hardware_revision: 'pilot-1', candidate_key: factoryKey };
+    const assignments = '/sensor-firmware/' + owner.id + '/assignments';
+    const heartbeat = async envelope => {
+        const reply = await fetch(api + '/api/heartbeat', {
+            method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' },
+            body: JSON.stringify(envelope)
+        });
+        const payload = await reply.json();
+        assert.equal(reply.status, 200, JSON.stringify(payload));
+        return payload;
+    };
+    const sync = sensor_sync => heartbeat({ sensor_sync: { version: 1, ...sensor_sync } });
+    const acknowledge = op => sync({ result: { id: op.id, state: 'applied' } });
+    const pair = bytes => sync({ pairing: { route: 'lora', window: randomWindow, message: bytes.toString('hex') } });
+    const randomWindow = randomBytes(16).toString('hex');
+    const imagePath = process.env.TEST_SENSOR_FIRMWARE_IMAGE;
+    // CI can exercise the HTTP contract without an ESP build. A bench run can
+    // supply its real 0.3.1 direct-profile app to check full-size delivery.
+    const image = imagePath ? await readFile(imagePath) : Buffer.alloc(17000, 0x4c);
+    if (!imagePath) {
+        image[0] = 0xe9;
+        image.writeUInt16LE(9, 12);
+        image.writeUInt32LE(0xabcd5432, 32);
+        image.fill(0, 48, 112);
+        image.write('0.3.1-dev-fuota-direct', 48);
+        image.write('smarta_radar_sensor', 80);
+    }
+    const query = (id, index) => api + '/api/sensor-firmware/chunk?' + new URLSearchParams({ assignment: id, index });
+    async function expectStatus(response, status) {
+        const reply = await response;
+        assert.equal(reply.status, status, await reply.text());
+    }
+
+    await operation('/sensors/config', 'PUT', { enabled: true });
+    try {
+        await operation(factoryPath, 'PUT', factory);
+        await operation(factoryPath + '/completion', 'PUT', factory);
+        await operation('/sensor-schemas', 'POST', { type: 'schema', product: 257, schema: 1, length: 2,
+            fields: [{ id: 257, kind: 0, unit: 1, bit: 0, bits: 16, order: 1, signed: 0,
+                scale: 1, offset: 0, divisor: 1, min: 150, max: 40000, unavailable: 65535 }] });
+        await operation('/sensors/' + device + '/assignment', 'PUT', { gateway: owner.id, asset: 'firmware-fixture', schema: 1 });
+        const schema = (await sync()).sensor_sync.operation;
+        assert.equal(schema.type, 'schema');
+        await acknowledge(schema);
+        const hello = Buffer.concat([Buffer.from([0x2e, 1]), Buffer.from(device, 'hex'), randomBytes(16)]);
+        const challenge = Buffer.from((await pair(hello)).sensor_sync.pairing.message, 'hex');
+        const proof = Buffer.concat([Buffer.from([0x2e, 3]), challenge.subarray(2, 24),
+            authenticator(factoryKey, challenge, 1)]);
+        const registration = (await pair(proof)).sensor_sync.operation;
+        assert.equal(registration.type, 'pair');
+        await acknowledge(registration);
+
+        const upload = await fetch(admin + '/manage/files', {
+            method: 'POST', headers: { authorization, 'x-playground-action': '1',
+                'content-type': 'application/octet-stream', 'x-file-name': 'radar-0.3.1.bin' },
+            body: image
+        });
+        const file = await upload.json();
+        assert.equal(upload.status, 200, JSON.stringify(file));
+        assert.equal(file.sha256, sha256(image));
+        const release = await operation('/sensor-firmware/releases', 'POST', {
+            file: file.id, product: factory.product, hardware_revision: factory.hardware_revision,
+            version: '0.3.1', fuota_profile: 'direct'
+        });
+        const id = randomBytes(16).toString('hex');
+        const assignment = { id, device, generation: registration.generation, release: release.id };
+        const inventory = { device, generation: assignment.generation, product: factory.product,
+            hardware_revision: factory.hardware_revision, running_firmware: '0.3.0',
+            sensor_status_counter: '0000000000000005' };
+        await sync({ inventory: { ...inventory, fuota_profile: 'expander' } });
+        await operation(assignments, 'POST', assignment, 409);
+        await sync({ inventory: { ...inventory, fuota_profile: 'direct', sensor_status_counter: '0000000000000006' } });
+        assert.equal((await operation(assignments, 'POST', assignment)).stage, 'queued');
+        assert.equal((await operation(assignments, 'POST', assignment)).id, id);
+
+        const exchange = report => heartbeat({ sensor_firmware: { version: 1, report } }).then(body => body.sensor_firmware);
+        const discovered = (await exchange()).assignments;
+        assert.equal(discovered.length, 1);
+        const [offer] = discovered;
+        assert.deepEqual([offer.id, offer.size, offer.sha256], [id, image.length, sha256(image)]);
+        assert.equal(offer.chunkCount, Math.ceil(image.length / offer.chunkSize));
+        const chunk = (index, credential = bearer(token)) => fetch(query(id, index), { headers: credential });
+        await expectStatus(chunk(0, { 'x-api-key': credentials.API_KEY }), 403);
+        await expectStatus(chunk(0, bearer(otherToken)), 404);
+        await expectStatus(chunk(offer.chunkCount), 416);
+
+        const pieces = [];
+        for (let index = 0; index < offer.chunkCount; index++) {
+            const reply = await chunk(index);
+            assert.equal(reply.status, 206);
+            const start = index * offer.chunkSize;
+            const end = Math.min(start + offer.chunkSize, image.length);
+            assert.equal(reply.headers.get('content-range'), `bytes ${start}-${end - 1}/${image.length}`);
+            assert.equal(reply.headers.get('content-length'), String(end - start));
+            assert.equal(reply.headers.get('content-type'), 'application/octet-stream');
+            assert.equal(reply.headers.get('cache-control'), 'no-store');
+            pieces.push(Buffer.from(await reply.arrayBuffer()));
+        }
+        assert.deepEqual(Buffer.concat(pieces), image);
+
+        const verified = { id, sequence: 1, stage: 'verified', bytes: image.length };
+        const confirmed = { ...verified, sequence: 2, stage: 'confirmed', running_version: '0.3.1',
+            sensor_counter: '0000000000000008' };
+        assert.deepEqual((await exchange(verified)).receipt, { id, sequence: 1 });
+        assert.deepEqual((await exchange(confirmed)).receipt, { id, sequence: 2 });
+        await stop();
+        await start();
+        const recovered = await exchange(confirmed);
+        assert.deepEqual(recovered.receipt, { id, sequence: 2 });
+        assert.deepEqual(recovered.assignments, []);
+        assert.equal((await operation(assignments))[0].stage, 'confirmed');
+        await sync({ inventory: { ...inventory, fuota_profile: 'direct', sensor_status_counter: '0000000000000007' } });
+        await operation(assignments, 'POST', { ...assignment, id: randomBytes(16).toString('hex') }, 409);
+        await expectStatus(chunk(0), 404);
+    } finally {
         await operation('/sensors/config', 'PUT', { enabled: false });
     }
 });
