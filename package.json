@@ -1,6 +1,6 @@
 {
   "name": "api-playground",
-  "version": "1.4.0-rc.2",
+  "version": "1.4.0-rc.3",
   "description": "Self-hosted API test endpoint and binary delivery console",
   "private": true,
   "scripts": {

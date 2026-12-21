@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0-rc.3
+
+- Accept Gateway faults independently of heartbeat, store them durably and acknowledge exact retries.
+- Show active faults, recovery history and diagnostic events in Smarta Sensors.
+
+## 1.4.0-rc.2
+
+- Serve compressed radar firmware over FUOTA with compatibility checks and verified recovery.
+
 ## 1.4.0-rc.1
 
 - Add sensor firmware release upload, compatibility checks and per-sensor assignments.
