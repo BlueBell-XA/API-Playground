@@ -5,6 +5,7 @@ import { mkdtemp, copyFile, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
 
 const image = process.argv[2];
 const previousImage = process.argv[3];
@@ -118,9 +119,11 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
     const release = await manage('/sensor-firmware/releases', 'POST', { file: file.id, product: factory.product,
         hardware_revision: factory.hardware_revision, version: '0.3.1', fuota_profile: 'direct' });
     const assignmentPath = '/sensor-firmware/' + deviceId + '/assignments';
-    const exchange = report => heartbeat({ sensor_firmware: { version: 1, report } }).then(body => body.sensor_firmware);
-    const chunkPath = (id, index) => '/api/sensor-firmware/chunk?' + new URLSearchParams({ assignment: id, index });
-    const fetchChunk = (id, index) => request(chunkPath(id, index), {
+    const exchange = (report, accept_compression) =>
+        heartbeat({ sensor_firmware: { version: 1, report, accept_compression } }).then(body => body.sensor_firmware);
+    const chunkPath = (id, index, encoding) => '/api/sensor-firmware/chunk?' +
+        new URLSearchParams({ assignment: id, index, ...(encoding ? { encoding } : {}) });
+    const fetchChunk = (id, index, encoding) => request(chunkPath(id, index, encoding), {
         headers: { 'x-api-key': '', authorization: 'Bearer ' + deviceToken }
     });
     const assign = async (fault = '') => {
@@ -155,6 +158,11 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
     const flipped = Buffer.from(image.subarray(0, corruptOffer.chunkSize));
     flipped[0] ^= 1;
     assert.deepEqual(Buffer.from(await corruptResponse.arrayBuffer()), flipped);
+    const [compressedCorruptOffer] = (await exchange(undefined, 'deflate')).assignments;
+    const corruptEncoded = await fetchChunk(corrupted, 0, 'deflate');
+    assert.equal(corruptEncoded.status, 206);
+    const corruptHeader = Buffer.from(await corruptEncoded.arrayBuffer());
+    assert.throws(() => inflateSync(corruptHeader, { maxOutputLength: image.length }));
     await cancel(corrupted);
 
     // Retry the stored release with a new assignment ID and no injected fault.
@@ -164,13 +172,17 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
     const [offer] = firstOffer;
     assert.deepEqual([offer.id, offer.sha256, offer.size], [id, digest, image.length]);
     assert.equal(offer.chunkCount, Math.ceil(image.length / offer.chunkSize));
+    assert.equal(offer.deflate, undefined);
+    const encodedOffers = (await exchange(undefined, 'deflate')).assignments;
+    const compressed = encodedOffers[0].deflate;
+    assert(compressed.size < image.length && compressed.sha256 === compressedCorruptOffer.deflate.sha256);
     assert.equal((await request(chunkPath(id, 0))).status, 403);
     const chunk = async index => {
-        const response = await fetchChunk(id, index);
+        const response = await fetchChunk(id, index, 'deflate');
         assert.equal(response.status, 206);
-        const start = index * offer.chunkSize;
-        const end = Math.min(start + offer.chunkSize, image.length);
-        assert.equal(response.headers.get('content-range'), `bytes ${start}-${end - 1}/${image.length}`);
+        const start = index * compressed.chunkSize;
+        const end = Math.min(start + compressed.chunkSize, compressed.size);
+        assert.equal(response.headers.get('content-range'), `bytes ${start}-${end - 1}/${compressed.size}`);
         assert.equal(response.headers.get('content-length'), String(end - start));
         assert.equal(response.headers.get('cache-control'), 'no-store');
         return Buffer.from(await response.arrayBuffer());
@@ -179,6 +191,7 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
     // The caller replaces both containers while retaining the disposable data volume.
     return async () => {
         assert.deepEqual((await exchange()).assignments, firstOffer);
+        assert.deepEqual((await exchange(undefined, 'deflate')).assignments, encodedOffers);
         const managementPath = '/remote-management/' + deviceId;
         await manage('/remote-management/config', 'PUT', { enabled: true });
         const managementSession = { version: 1, storage_ready: true, accepted_through: '0000000000000000',
@@ -187,12 +200,13 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
         const command = await manage(managementPath + '/commands', 'POST', { type: 'gateway.status' });
         const duringDownload = await heartbeat({
             management: managementSession,
-            sensor_firmware: { version: 1, report: { id, sequence: 1, stage: 'downloading', bytes: pieces[0].length } }
+            sensor_firmware: { version: 1, accept_compression: 'deflate',
+                report: { id, sequence: 1, stage: 'downloading', bytes: pieces[0].length } }
         });
         assert.equal(duringDownload.management.result_upload, true);
         assert.deepEqual(duringDownload.commands.map(item => item.id), [command.id]);
         assert.deepEqual(duringDownload.sensor_firmware.receipt, { id, sequence: 1 });
-        assert.deepEqual(duringDownload.sensor_firmware.assignments, firstOffer);
+        assert.deepEqual(duringDownload.sensor_firmware.assignments, encodedOffers);
         const reading = { device, generation: registration.generation, counter: '6', binding: registration.binding,
             product: factory.product, schema: 1, rssi_dbm: -67, observed_utc: null, status: 'decoded',
             fields: [{ id: 257, kind: 0, unit: 1, quality: 0, value: 2616 }] };
@@ -201,16 +215,18 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
         // Exercise the same authenticated Gateway on all three ingress routes
         // while the assignment remains in its download phase.
         const [nextBytes, telemetry, management] = await Promise.all([
-            chunk(offer.chunkCount > 1 ? 1 : 0),
+            chunk(compressed.chunkCount > 1 ? 1 : 0),
             gatewayPost('/api/telemetry', { version: 1, data_loss_total: '0', records: [reading] }),
             gatewayPost('/api/command-results', { version: 1, command_results: [commandResult] })
         ]);
         assert.deepEqual(telemetry, { version: 1, receipts: [{ device, generation: registration.generation, counter: '6' }] });
         assert.deepEqual(management, { version: 1, receipts: [{ id: command.id, state: 'completed' }] });
         assert.equal((await manage(managementPath)).commands[0].state, 'completed');
-        if (offer.chunkCount > 1) pieces.push(nextBytes);
-        for (let index = 2; index < offer.chunkCount; index++) pieces.push(await chunk(index));
-        assert.deepEqual(Buffer.concat(pieces), image);
+        if (compressed.chunkCount > 1) pieces.push(nextBytes);
+        for (let index = 2; index < compressed.chunkCount; index++) pieces.push(await chunk(index));
+        const encoded = Buffer.concat(pieces);
+        assert.equal(createHash('sha256').update(encoded).digest('hex'), compressed.sha256);
+        assert.deepEqual(inflateSync(encoded, { maxOutputLength: image.length }), image);
         const verified = { id, sequence: 2, stage: 'verified', bytes: image.length };
         const confirmed = { ...verified, sequence: 3, stage: 'confirmed', running_version: '0.3.1',
             sensor_counter: '0000000000000007' };
@@ -221,7 +237,7 @@ async function prepareFirmwareTransfer(imagePath, factory, deviceToken) {
             assert.deepEqual(reply.assignments, []);
         }
         assert.equal((await manage(assignmentPath))[0].stage, 'confirmed');
-        console.log(`Sensor firmware acceptance passed: outage, corruption, cancellation, concurrent telemetry and management, and a clean retry of ${offer.chunkCount} chunks across container replacement.`);
+        console.log(`Sensor firmware acceptance passed: outage, corruption, cancellation, concurrent telemetry and management, and ${compressed.chunkCount} DEFLATE chunks across container replacement (${compressed.size}/${image.length} bytes).`);
     };
 }
 
