@@ -79,6 +79,21 @@
         <p v-if="!remote.metrics.length">No operational telemetry received.</p>
         <details v-for="sample in remote.metrics" :key="sample.id"><summary>{{ utc(sample.received * 1000) }} UTC · {{ sample.ppp ? 'PPP connected' : 'PPP down' }} · {{ sample.faults }} fault bits</summary><pre>{{ pretty(sample) }}</pre></details>
       </template>
+      <template v-if="remoteGateway">
+        <h3>Active faults</h3>
+        <p v-if="!remote.diagnostics?.active?.length">No active faults reported.</p>
+        <details v-for="event in remote.diagnostics?.active" :key="event.id">
+          <summary>{{ faultSource(event) }} · {{ faultDescription(event) }} · {{ ['','Info','Warning','Error','Critical'][event.severity] }}</summary>
+          <pre>{{ pretty(event) }}</pre>
+        </details>
+        <h3>Recent fault and diagnostic events</h3>
+        <p v-if="remote.diagnostics?.recent?.[0]?.lost">The Gateway reports {{ remote.diagnostics.recent[0].lost }} discarded events. Fault history may be incomplete.</p>
+        <p v-if="!remote.diagnostics?.recent?.length">No diagnostic events received.</p>
+        <details v-for="event in remote.diagnostics?.recent" :key="event.id">
+          <summary>{{ utc((event.utc || event.received) * 1000) }} UTC{{ event.utc ? '' : ' (received)' }} · {{ faultSource(event) }} · {{ ['','Active','Recovered','Event','Superseded'][event.state] }} · {{ faultDescription(event) }}</summary>
+          <pre>{{ pretty(event) }}</pre>
+        </details>
+      </template>
     </section>
     <section class="pg-card">
       <h2>Sensor firmware</h2>
@@ -205,6 +220,22 @@ export default {
         }
     },
     methods:{
+        faultSource(event) { return event.sensor === '0000000000000000' ? 'Gateway' : `Sensor ${event.sensor.slice(-12)}` },
+        faultDescription(event) {
+            if (event.code === 16 && Number.isInteger(event.detail)) {
+                // ESP-IDF esp_reset_reason_t values recorded at application start.
+                const reasons = ['Unknown reason', 'Power-on', 'External pin', 'Software restart', 'Panic',
+                    'Interrupt watchdog', 'Task watchdog', 'Other watchdog', 'Deep sleep', 'Brownout', 'SDIO',
+                    'USB peripheral', 'JTAG', 'eFuse error', 'Power glitch', 'CPU lockup']
+                const reason = reasons[event.detail] ?? `Reason ${event.detail}`
+                return `${event.description} (${reason})`
+            }
+            if ((event.code === 13 || event.code === 18) && event.detail) {
+                const stalled = ['LoRa', 'display', 'cellular'].filter((_, index) => event.detail & (1 << index))
+                if (stalled.length) return `${event.description} (${stalled.join(', ')})`
+            }
+            return event.description
+        },
         sensorFirmwareStage(job) {
             if (job.report?.reason === 'confirmation_timeout') return 'Confirmation timed out'
             if (job.report?.reason === 'sensor_power') return 'Sensor power check failed'

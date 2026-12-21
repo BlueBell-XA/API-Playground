@@ -77,7 +77,15 @@ function install(db) {
             PRIMARY KEY(gateway, device, generation));
         CREATE TABLE IF NOT EXISTS remote_metrics (
             gateway TEXT NOT NULL, id TEXT NOT NULL, sample TEXT NOT NULL, received INTEGER NOT NULL,
-            PRIMARY KEY(gateway,id));`);
+            PRIMARY KEY(gateway,id));
+        CREATE TABLE IF NOT EXISTS remote_fault_events (
+            gateway TEXT NOT NULL, id TEXT NOT NULL, sensor TEXT NOT NULL, code INTEGER NOT NULL,
+            state INTEGER NOT NULL, sample TEXT NOT NULL, received INTEGER NOT NULL,
+            PRIMARY KEY(gateway,id));
+        CREATE INDEX IF NOT EXISTS remote_faults_source ON remote_fault_events(gateway,sensor,code);
+        CREATE TABLE IF NOT EXISTS remote_fault_state (
+            gateway TEXT PRIMARY KEY, watermark INTEGER NOT NULL, sample TEXT NOT NULL, received INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS remote_faults_gateway ON remote_fault_events(gateway);`);
 }
 
 function createRemoteManagement({ get, all, run, factory, approved, now = () => Math.floor(Date.now() / 1000) }) {
@@ -267,6 +275,91 @@ function createRemoteManagement({ get, all, run, factory, approved, now = () => 
         return { gateway_receipt: sample.id };
     }
 
+    const faultId = id => typeof id === 'string' && /^[0-9a-f]{16}-[0-9a-f]{8}$/.test(id);
+    const validFault = input => {
+        const isSensor = integer(input.code, 100, 103);
+        return hex(input.sensor, 16) && (isSensor || integer(input.code, 1, 18)) &&
+            (isSensor ? input.sensor !== zero : input.sensor === zero) &&
+            integer(input.severity, 1, 4) && typeof input.description === 'string' &&
+            /^[A-Za-z0-9 ,./()-]{1,96}$/.test(input.description);
+    };
+
+    function faultEvent(gateway, input) {
+        authorise(gateway);
+        const fields = ['kind', 'id', 'sensor', 'code', 'state', 'severity', 'description', 'occurrences',
+            'utc', 'uptime_s', 'detail', 'lost'];
+        check(keys(input, fields) && input.kind === 'fault' && faultId(input.id) && validFault(input) &&
+            integer(input.state, 1, 4) && ([16, 18].includes(input.code) ? input.state === 3 : input.state !== 3) &&
+            integer(input.occurrences, input.state === 3 ? 0 : 1, 65535) &&
+            integer(input.utc, 0, maximum32) && integer(input.uptime_s, 0, maximum32) &&
+            integer(input.detail, -2147483648, 2147483647) && integer(input.lost, 0, maximum32),
+            'Invalid Gateway fault event');
+        const sample = JSON.stringify(canonical(input));
+        const previous = get('SELECT sample FROM remote_fault_events WHERE gateway=? AND id=?', gateway, input.id);
+        check(!previous || previous.sample === sample, 'Gateway fault receipt conflict', 409);
+        if (!previous) {
+            check(get('SELECT count(*) AS count FROM remote_fault_events').count < 100000,
+                'Gateway fault event capacity reached', 503);
+            run('INSERT INTO remote_fault_events VALUES(?,?,?,?,?,?,?)', gateway, input.id, input.sensor,
+                input.code, input.state, sample, now());
+        }
+        return { gateway_receipt: input.id };
+    }
+
+    const faultKey = fault => fault.sensor + ':' + fault.code;
+
+    function faultState(gateway, input) {
+        authorise(gateway);
+        check(keys(input, ['kind', 'id', 'lost', 'active']) && input.kind === 'fault_state' && faultId(input.id) &&
+            integer(input.lost, 0, maximum32) && Array.isArray(input.active) && input.active.length <= 33,
+            'Invalid Gateway fault state');
+        const seen = new Set();
+        for (const fault of input.active) {
+            check(keys(fault, ['sensor', 'code', 'severity', 'description', 'occurrences']) && validFault(fault) &&
+                ![16, 18].includes(fault.code) && integer(fault.occurrences, 1, 65535) && !seen.has(faultKey(fault)),
+                'Invalid or duplicate active fault');
+            seen.add(faultKey(fault));
+        }
+        const anchor = get('SELECT rowid FROM remote_fault_events WHERE gateway=? AND id=?', gateway, input.id);
+        check(anchor, 'Missing Gateway fault state watermark', 409);
+        const sample = JSON.stringify(canonical(input));
+        const previous = get('SELECT watermark,sample FROM remote_fault_state WHERE gateway=?', gateway);
+        check(previous?.watermark !== anchor.rowid || previous.sample === sample, 'Gateway fault state receipt conflict', 409);
+        if (!previous || anchor.rowid > previous.watermark) {
+            run(`INSERT INTO remote_fault_state VALUES(?,?,?,?) ON CONFLICT(gateway)
+                DO UPDATE SET watermark=excluded.watermark,sample=excluded.sample,received=excluded.received`,
+                gateway, anchor.rowid, sample, now());
+        }
+        return { gateway_receipt: input.id };
+    }
+
+    function diagnostics(gateway) {
+        const samples = rows => rows.map(row => ({ received: row.received, ...JSON.parse(row.sample) }));
+        const checkpoint = get('SELECT watermark,sample,received FROM remote_fault_state WHERE gateway=?', gateway);
+        const active = new Map();
+        if (checkpoint) {
+            const state = JSON.parse(checkpoint.sample);
+            for (const fault of state.active) {
+                const key = faultKey(fault);
+                active.set(key, { ...fault, state: 1, id: state.id + ':' + key, received: checkpoint.received });
+            }
+        }
+        const changes = samples(all(`SELECT e.received,e.sample FROM remote_fault_events e WHERE e.gateway=?
+            AND e.rowid>? AND e.state<>3 AND e.rowid=(SELECT max(c.rowid) FROM remote_fault_events c
+                WHERE c.gateway=e.gateway AND c.sensor=e.sensor AND c.code=e.code)
+            ORDER BY e.rowid`, gateway, checkpoint?.watermark ?? 0));
+        for (const fault of changes) {
+            const key = faultKey(fault);
+            if (fault.state === 1) active.set(key, fault);
+            else active.delete(key);
+        }
+        return {
+            active: Array.from(active.values()).sort((a, b) => b.received - a.received).slice(0, 64),
+            recent: samples(all(`SELECT received,sample FROM remote_fault_events WHERE gateway=?
+                ORDER BY rowid DESC LIMIT 50`, gateway))
+        };
+    }
+
     function confirmedSensorSettings(gateway, device, generation, applied) {
         if (!applied) return null;
         const version = applied.toString(16).padStart(8, '0');
@@ -319,7 +412,7 @@ function createRemoteManagement({ get, all, run, factory, approved, now = () => 
                     configuration: confirmedSensorSettings(gateway, device, generation, applied) };
             });
         return { enabled: enabled(), gateway: status ? { ...status, requested: requestedVersion('', 0, status) } : null,
-            firmware_version: firmwareFor(gateway), inventory,
+            firmware_version: firmwareFor(gateway), inventory, diagnostics: diagnostics(gateway),
             commands: all(`SELECT command,report,created,state FROM remote_commands WHERE gateway=? AND (
                 id IN (SELECT id FROM remote_commands WHERE gateway=? ORDER BY id DESC LIMIT 100)
                 OR (state IN ('queued','dispatched','acknowledged') AND (expires>=? OR id>?)))
@@ -329,7 +422,7 @@ function createRemoteManagement({ get, all, run, factory, approved, now = () => 
                 .map(row => ({ received: row.received, ...JSON.parse(row.sample) })) };
     }
 
-    return { enabled, setEnabled, setFirmware, enqueue, heartbeat, results, telemetry, view };
+    return { enabled, setEnabled, setFirmware, enqueue, heartbeat, results, telemetry, faultEvent, faultState, view };
 }
 
 module.exports = { install, createRemoteManagement };

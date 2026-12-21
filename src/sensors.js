@@ -260,6 +260,8 @@ function createSensorService(store, config) {
         });
     }
     function telemetry(gateway, input) {
+        if (input?.kind === 'fault') return transaction(() => remote.faultEvent(gateway, input));
+        if (input?.kind === 'fault_state') return transaction(() => remote.faultState(gateway, input));
         if (input && Object.hasOwn(input, 'gateway')) return transaction(() => remote.telemetry(gateway, input));
         check(input && input.version === 1 && counter(input.data_loss_total, true) && Array.isArray(input.records) && input.records.length > 0 && input.records.length <= 2, 'Invalid telemetry envelope');
         return transaction(() => {

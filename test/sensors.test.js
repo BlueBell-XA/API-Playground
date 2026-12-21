@@ -415,6 +415,44 @@ test('Gateway telemetry is scoped and idempotent with exact receipts across a re
     assert.equal(f.service.remote.view(gateway).metrics[0].ppp, true);
 });
 
+test('Gateway fault receipts and active-state reconciliation survive a restart', t => {
+    const f = fixture(t);
+    f.service.setEnabled(true);
+    const upload = (sample, source = gateway) => f.service.telemetry(source, sample);
+    const diagnostics = (source = gateway) => f.service.remote.view(source).diagnostics;
+    const active = { kind: 'fault', id: '1234567890abcdef-00000001', sensor: '0000000000000000',
+        code: 6, state: 1, severity: 2, description: 'Portal communication failed', occurrences: 1,
+        utc: 0, uptime_s: 5, detail: 503, lost: 0 };
+    const reset = { ...active, id: '1234567890abcdef-00000003', code: 16, state: 3, severity: 1,
+        description: 'Gateway reset', occurrences: 0, detail: 11, lost: 1 };
+    const checkpoint = { kind: 'fault_state', id: reset.id, lost: 1, active: [] };
+
+    const receipt = { gateway_receipt: active.id };
+    assert.deepEqual(upload(active), receipt);
+    f.restart();
+    assert.deepEqual(upload(active), receipt);
+    assert.throws(() => upload({ ...active, detail: 502 }), /receipt conflict/);
+    assert.deepEqual(diagnostics().active.map(event => event.id), [active.id]);
+    assert.equal(diagnostics().recent.length, 1);
+
+    assert.deepEqual(upload(active, other), receipt);
+    assert.throws(() => upload(checkpoint), /watermark/);
+    upload(reset);
+    assert.deepEqual(upload(checkpoint), { gateway_receipt: reset.id });
+    f.restart();
+    assert.deepEqual(upload(checkpoint), { gateway_receipt: reset.id });
+    assert.throws(() => upload({ ...checkpoint, lost: 2 }), /receipt conflict/);
+    assert.deepEqual(diagnostics().active, []);
+    assert.deepEqual(diagnostics(other).active.map(event => event.id), [active.id]);
+
+    const later = { ...active, id: '1234567890abcdef-00000004', occurrences: 2, lost: 1 };
+    upload(later);
+    assert.deepEqual(diagnostics().active.map(event => event.id), [later.id]);
+    upload({ ...later, id: '1234567890abcdef-00000005', state: 2, detail: 0 });
+    assert.deepEqual(diagnostics().active, []);
+    assert.equal(diagnostics().recent.length, 4);
+});
+
 test('the native Gateway exchanges durable management results and operational telemetry with API Playground',
     { skip: !process.env.SMARTA_PORTAL_WIRE_RUNNER, timeout: 90000 }, async t => {
     const { spawn } = require('node:child_process');
