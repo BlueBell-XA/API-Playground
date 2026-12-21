@@ -1,10 +1,18 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
+const { execFile } = require('node:child_process');
+const { resolve } = require('node:path');
+const { promisify } = require('node:util');
+const { deflate, inflate } = require('node:zlib');
 const { HttpError } = require('./http-utils');
 const { readSlice, withFile } = require('./files');
 
 const chunkSize = 16384;
+const compress = promisify(deflate);
+const decompress = promisify(inflate);
+const runEncoder = promisify(execFile);
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const maxImageSize = 0x290000;
 const firmwarePath = '/api/sensor-firmware/chunk';
 const identifier = (value, digits) => typeof value === 'string' && value.length === digits && !/[^0-9a-f]/.test(value);
@@ -38,6 +46,9 @@ function installFirmware(db) {
             id TEXT PRIMARY KEY, file TEXT NOT NULL, product INTEGER NOT NULL, hw TEXT NOT NULL,
             profile TEXT NOT NULL, version TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
             UNIQUE(product,hw,profile,version));
+        CREATE TABLE IF NOT EXISTS fuota_deflate (
+            release TEXT PRIMARY KEY REFERENCES fuota_releases(id),
+            sha256 TEXT NOT NULL, size INTEGER NOT NULL, bytes BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS fuota_observed (
             gateway TEXT NOT NULL, device TEXT NOT NULL, generation INTEGER NOT NULL,
             profile TEXT NOT NULL, version TEXT NOT NULL, sensor_counter TEXT, PRIMARY KEY(gateway,device,generation));
@@ -56,9 +67,11 @@ function installFirmware(db) {
 }
 
 function createSensorFirmware({ get, all, run, transaction, factory, store }) {
+    let encoding = false;
     const approved = gateway => identifier(gateway, 64) && store.device(gateway)?.status === 'approved';
     const active = stage => !terminal.includes(stage);
     const releaseFor = id => get('SELECT * FROM fuota_releases WHERE id=?', id);
+    const deflateFor = id => get('SELECT sha256,size FROM fuota_deflate WHERE release=?', id);
     const assignmentFor = id => get('SELECT * FROM fuota_assignments WHERE id=?', id);
     const registered = (gateway, device, generation) => {
         const sensor = factory(device);
@@ -77,22 +90,51 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
         check(typeof input.file === 'string' && /^[0-9a-f-]{36}$/.test(input.file), 'Invalid uploaded file ID');
         const file = store.file(input.file);
         check(file && identifier(file.sha256, 64) && integer(file.size, 288, maxImageSize), 'Invalid firmware file');
-        const header = await withFile(store.filePath(file.id), handle => readSlice(handle, 0, 288));
+        const filePath = store.filePath(file.id);
+        const image = await withFile(filePath, handle => readSlice(handle, 0, file.size));
+        const header = image.subarray(0, 288);
         const field = offset => header.subarray(offset, offset + 32).toString('latin1').split('\0', 1)[0];
         const suffix = '-fuota-' + input.fuota_profile;
         check(header[0] === 0xe9 && header.readUInt16LE(12) === 9 && header.readUInt32LE(32) === 0xabcd5432 &&
             field(80) === 'smarta_radar_sensor' &&
             [input.version + suffix, input.version + '-dev' + suffix].includes(field(48)),
             'ESP application identity, version or FUOTA profile mismatch');
+        check(sha256(image) === file.sha256, 'Firmware upload changed', 409);
+        const existing = get('SELECT * FROM fuota_releases WHERE product=? AND hw=? AND profile=? AND version=?',
+            input.product, input.hardware_revision, input.fuota_profile, input.version);
+        check(!existing || existing.sha256 === file.sha256, 'Release already exists with different content', 409);
+        if (existing && deflateFor(existing.id)) return existing;
+        // Materialise one immutable representation for every indexed download.
+        // This keeps chunk boundaries and hashes stable across retries and deployments.
+        check(!encoding, 'Another firmware release is being prepared', 409);
+        encoding = true;
+        let compressed;
+        try {
+            try {
+                ({ stdout: compressed } = await runEncoder('zopfli', ['--zlib', '--i5', '-c', resolve(filePath)], {
+                    timeout: 45000, maxBuffer: maxImageSize + 32768, encoding: 'buffer', windowsHide: true
+                }));
+            } catch (error) {
+                // Local Node development can run without the packaged encoder.
+                if (error.code !== 'ENOENT') throw new HttpError(503, 'Firmware encoder unavailable');
+                compressed = await compress(image, { level: 9, windowBits: 15, memLevel: 6 });
+            }
+            const verified = await decompress(compressed, { maxOutputLength: file.size });
+            check(verified.equals(image), 'Encoded firmware failed verification', 409);
+        } finally {
+            encoding = false;
+        }
         return transaction(() => {
             check(store.file(file.id)?.sha256 === file.sha256, 'Firmware upload changed', 409);
             const { product, version, hardware_revision: hw, fuota_profile: profile } = input;
             const prior = get('SELECT * FROM fuota_releases WHERE product=? AND hw=? AND profile=? AND version=?',
                 product, hw, profile, version);
             check(!prior || prior.sha256 === file.sha256, 'Release already exists with different content', 409);
-            if (prior) return prior;
-            const id = randomBytes(16).toString('hex');
-            run('INSERT INTO fuota_releases VALUES(?,?,?,?,?,?,?,?)', id, file.id, product, hw, profile, version, file.sha256, file.size);
+            const id = prior?.id ?? randomBytes(16).toString('hex');
+            if (!prior)
+                run('INSERT INTO fuota_releases VALUES(?,?,?,?,?,?,?,?)', id, file.id, product, hw, profile, version, file.sha256, file.size);
+            if (compressed.length < file.size)
+                run('INSERT OR IGNORE INTO fuota_deflate VALUES(?,?,?,?)', id, sha256(compressed), compressed.length, compressed);
             return releaseFor(id);
         });
     }
@@ -202,34 +244,42 @@ function createSensorFirmware({ get, all, run, transaction, factory, store }) {
         return { version: 1, ...(receipt ? { receipt } : {}), assignments: jobs.map(job => {
             const release = releaseFor(job.release);
             const cancelled = Boolean(job.cancelled || !registered(gateway, job.device, job.generation));
+            const compressed = input.accept_compression === 'deflate' && deflateFor(job.release);
             return { id: job.id, device: job.device, generation: job.generation, cancelled,
                 product: release.product, hardware_revision: release.hw, source_version: job.source, version: release.version,
                 fuota_profile: release.profile, size: release.size, sha256: release.sha256,
-                chunkSize, chunkCount: Math.ceil(release.size / chunkSize) };
+                chunkSize, chunkCount: Math.ceil(release.size / chunkSize),
+                ...(compressed ? { deflate: { version: release.version, size: compressed.size, sha256: compressed.sha256,
+                    chunkSize, chunkCount: Math.ceil(compressed.size / chunkSize) } } : {}) };
         }) };
     }
 
     async function sendChunk(gateway, query, res) {
-        const ids = query.getAll('assignment'), indexes = query.getAll('index');
+        const ids = query.getAll('assignment'), indexes = query.getAll('index'), encodings = query.getAll('encoding');
         check(ids.length === 1 && identifier(ids[0], 32) && indexes.length === 1 &&
-            /^(0|[1-9][0-9]{0,3})$/.test(indexes[0]), 'Invalid firmware chunk selector');
+            /^(0|[1-9][0-9]{0,3})$/.test(indexes[0]) &&
+            (!encodings.length || (encodings.length === 1 && encodings[0] === 'deflate')), 'Invalid firmware chunk selector');
         const job = assignmentFor(ids[0]);
         check(approved(gateway) && job?.gateway === gateway && active(job.stage) &&
             registered(gateway, job.device, job.generation), 'Firmware assignment unavailable', 404);
         check(!job.cancelled, 'Firmware assignment cancelled', 410);
         check(job.fault !== 'unavailable', 'Injected sensor firmware outage', 503);
         const release = releaseFor(job.release);
+        const representation = encodings.length ? deflateFor(job.release) : release;
+        check(representation, 'Firmware representation unavailable', 404);
         const start = Number(indexes[0]) * chunkSize;
-        check(start < release.size, 'Firmware chunk outside image', 416);
-        const length = Math.min(chunkSize, release.size - start);
-        const bytes = await withFile(store.filePath(release.file), handle => readSlice(handle, start, length));
+        check(start < representation.size, 'Firmware chunk outside image', 416);
+        const length = Math.min(chunkSize, representation.size - start);
+        const bytes = encodings.length
+            ? Buffer.from(get('SELECT substr(bytes,?,?) AS chunk FROM fuota_deflate WHERE release=?', start + 1, length, job.release).chunk)
+            : await withFile(store.filePath(release.file), handle => readSlice(handle, start, length));
         const current = assignmentFor(job.id);
         check(approved(gateway) && current && active(current.stage) && registered(gateway, job.device, job.generation),
             'Firmware assignment unavailable', 404);
         check(!current.cancelled, 'Firmware assignment cancelled', 410);
         if (!start && job.fault === 'corrupt_first_chunk') bytes[0] ^= 1;
         res.writeHead(206, { 'content-type': 'application/octet-stream', 'content-length': length,
-            'content-range': `bytes ${start}-${start + length - 1}/${release.size}`, 'cache-control': 'no-store' });
+            'content-range': `bytes ${start}-${start + length - 1}/${representation.size}`, 'cache-control': 'no-store' });
         res.end(bytes);
     }
 

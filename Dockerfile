@@ -27,6 +27,7 @@ RUN apt-get update -qq \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         login passwd libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
         libc-bin libc6 bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
+    && apt-get install -y --no-install-recommends zopfli=1.0.3-1 \
     && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
     && mkdir /data && chown node:node /data && chmod 0700 /data
 COPY LICENSE THIRD-PARTY.md ./

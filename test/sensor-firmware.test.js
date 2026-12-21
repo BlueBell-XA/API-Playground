@@ -7,6 +7,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
+const { inflateSync } = require('node:zlib');
 const { createSensorFirmware, installFirmware } = require('../src/sensor-firmware');
 
 test('sensor firmware compatibility, indexed delivery, fault injection and exact receipts', async t => {
@@ -76,6 +77,15 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     let response;
     const sink = { writeHead(status, headers) { response = { status, headers }; }, end(bytes) { response.bytes = bytes; } };
     const query = (assignment, index) => new URLSearchParams({ assignment, index });
+    const encodedQuery = assignment => new URLSearchParams({ assignment, index: 0, encoding: 'deflate' });
+    assert.equal(heartbeat().assignments[0].deflate, undefined);
+    const negotiated = service.heartbeat(gateway, { version: 1, accept_compression: 'deflate' }).assignments[0];
+    assert.equal(negotiated.sha256, file.sha256);
+    await assert.rejects(service.sendChunk(otherGateway, encodedQuery(id), sink), { status: 404 });
+    await service.sendChunk(gateway, encodedQuery(id), sink);
+    assert.equal(response.headers['content-range'], `bytes 0-${negotiated.deflate.size - 1}/${negotiated.deflate.size}`);
+    assert.equal(createHash('sha256').update(response.bytes).digest('hex'), negotiated.deflate.sha256);
+    assert.deepEqual(inflateSync(response.bytes), image);
     await assert.rejects(service.sendChunk(otherGateway, query(id, 0), sink), { status: 404 });
     await service.sendChunk(gateway, query(id, 1), sink);
     assert.equal(response.status, 206);
@@ -104,10 +114,13 @@ test('sensor firmware compatibility, indexed delivery, fault injection and exact
     await service.sendChunk(gateway, query(retry.id, 0), sink);
     assert.equal(response.bytes[0], image[0] ^ 1);
     assert.deepEqual(response.bytes.subarray(1), image.subarray(1, 16384));
+    await service.sendChunk(gateway, encodedQuery(retry.id), sink);
+    assert.notEqual(createHash('sha256').update(response.bytes).digest('hex'), negotiated.deflate.sha256);
     const inFlight = service.sendChunk(gateway, query(retry.id, 1), sink);
     service.cancel(gateway, retry.id);
     await assert.rejects(inFlight, { status: 410 });
     assert.equal(heartbeat().assignments[0].cancelled, true);
+    await assert.rejects(service.sendChunk(gateway, encodedQuery(retry.id), sink), { status: 410 });
     await assert.rejects(service.sendChunk(otherGateway, query(retry.id, 0), sink), { status: 404 });
     await assert.rejects(service.sendChunk(gateway, query(retry.id, 0), sink), { status: 410 });
     assert.equal(heartbeat({ id: retry.id, sequence: 1, stage: 'cancelled', bytes: 0 }).receipt.id, retry.id);
