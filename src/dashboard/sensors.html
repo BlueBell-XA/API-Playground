@@ -146,7 +146,8 @@
       <ul><li v-for="schema in state.schemas" :key="schema.product+':'+schema.schema">Product {{ schema.product }} · schema {{ schema.schema }} · {{ schema.fields.length }} fields</li></ul>
     </section>
     <section class="pg-card">
-      <h2>Authorise a sensor</h2>
+      <h2>Optional sensor assignment</h2>
+      <p>Factory-registered sensors can pair from the Gateway's LoRa window. Use this form to choose a custom asset name or schema before pairing.</p>
       <form @submit.prevent="assign">
         <label>Sensor <select v-model="assignment.device" required><option value="">Select sensor</option><option v-for="sensor in state.sensors" :key="sensor.device" :value="sensor.device">{{ sensor.serial }} · {{ sensor.device }}</option></select></label>
         <label>Gateway <select v-model="assignment.gateway" required><option value="">Select approved Gateway</option><option v-for="gateway in gateways" :key="gateway.id" :value="gateway.id">{{ gateway.name || gateway.id }}</option></select></label>

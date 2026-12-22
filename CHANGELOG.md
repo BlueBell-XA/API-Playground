@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0-rc.4
+
+- Pair factory-registered sensors over LoRa without a separate portal assignment. The first pairing binds the sensor to its approved Gateway only after a valid factory proof.
+
 ## 1.4.0-rc.3
 
 - Accept Gateway faults independently of heartbeat, store them durably and acknowledge exact retries.

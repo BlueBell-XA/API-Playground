@@ -75,7 +75,7 @@ test('factory reservations are unique, idempotent and do not rotate retained cre
     assert.ok(!visible.includes('factory_key'));
 });
 
-test('schema admission and explicit approved Gateway assignment precede pairing', t => {
+test('explicit assignments still require an approved Gateway and prevent cross-Gateway pairing', t => {
     const { service } = fixture(t);
     service.reserve(device, factory); service.complete(device, factory);
     assert.throws(() => service.assign(device, { gateway, asset: 'tank', schema: 1 }), /schema/i);
@@ -85,6 +85,50 @@ test('schema admission and explicit approved Gateway assignment precede pairing'
     service.assign(device, { gateway, asset: 'tank', schema: 1 });
     assert.throws(() => service.assign(device, { gateway: other, asset: 'tank', schema: 1 }), /reassign/i);
     assert.equal(service.heartbeat(other, pairing(hello)).sensor_sync.pairing.decision, 'reject');
+});
+
+test('LoRa pairing binds an unassigned factory sensor only after its verified proof', t => {
+    const f = fixture(t);
+    f.service.reserve(device, factory);
+    assert.equal(f.service.heartbeat(gateway, pairing(hello)).sensor_sync.pairing.decision, 'reject');
+    f.service.complete(device, factory);
+    assert.equal(f.service.heartbeat(gateway, pairing(hello)).sensor_sync.pairing.decision, 'reject');
+    f.service.putSchema(schema);
+    const ble = pairing(hello);
+    ble.pairing.route = 'ble';
+    assert.equal(f.service.heartbeat(gateway, ble).sensor_sync.pairing.decision, 'reject');
+    assert.throws(() => f.service.heartbeat('ff'.repeat(32), pairing(hello)), /not authorised/i);
+
+    const pending = f.service.heartbeat(gateway, pairing(hello)).sensor_sync;
+    assert.equal(pending.operation, undefined);
+    const challenge = pending.pairing.message;
+    const proof = prove(challenge);
+    const bad = proof.message.slice(0, -2) + (proof.message.endsWith('00') ? '01' : '00');
+    assert.equal(f.service.heartbeat(gateway, pairing(bad)).sensor_sync.pairing.decision, 'reject');
+    assert.equal(f.service.heartbeat(other, pairing(proof.message)).sensor_sync.pairing.decision, 'reject');
+    assert.equal(f.service.view().sensors[0].status, 'unassigned');
+    assert.equal(f.service.view().sensors[0].generation, 0);
+    assert.equal(f.service.view().operations.length, 0);
+
+    f.restart();
+    assert.equal(f.service.heartbeat(gateway, pairing(hello)).sensor_sync.pairing.message, challenge);
+    const acceptedProof = f.service.heartbeat(gateway, pairing(proof.message)).sensor_sync;
+    assert.equal(acceptedProof.operation.type, 'schema');
+    assert.equal(acceptedProof.pairing, undefined);
+    const sensor = f.service.view().sensors[0];
+    assert.equal(sensor.gateway, gateway);
+    assert.equal(sensor.asset, factory.serial);
+    assert.equal(sensor.generation, 1);
+    assert.equal(sensor.status, 'authorised');
+    ack(f.service, acceptedProof.operation);
+    f.restart();
+    const granted = f.service.heartbeat(gateway, pairing(proof.message)).sensor_sync;
+    assert.equal(granted.operation.type, 'pair');
+    assert.equal(granted.operation.binding, sensor.binding);
+    assert.equal(granted.pairing.message.slice(48), proof.grant.toString('hex'));
+    assert.equal(f.service.heartbeat(other, pairing(hello)).sensor_sync.pairing.decision, 'reject');
+    f.service.revoke(device);
+    assert.equal(f.service.heartbeat(gateway, pairing(hello)).sensor_sync.pairing.decision, 'reject');
 });
 
 test('exact challenges, grants and operations survive restart; proof authenticates the complete context', t => {

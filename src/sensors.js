@@ -175,18 +175,29 @@ function createSensorService(store, config) {
         if (message[0] !== 0x2e || !((message[1] === 1 && message.length === 24) || (message[1] === 3 && message.length === 40))) return { reply };
         const id = message.subarray(2, 8).toString('hex'), nonce = message.subarray(8, 24).toString('hex');
         const item = factory(id);
-        if (!deviceId(id) || !nonzero(nonce) || item?.status !== 'authorised' || item.state !== 'registered' || item.gateway !== gateway) return { reply };
+        if (!deviceId(id) || !nonzero(nonce) || item?.state !== 'registered') return { reply };
+        const automatic = pairing.route === 'lora' && item.status === 'unassigned' && !item.gateway;
+        if (!automatic && (item.status !== 'authorised' || item.gateway !== gateway)) return { reply };
         let attempt = decode(get('SELECT data FROM attempts WHERE device=? AND nonce=? AND gateway=?', id, nonce, gateway));
-        if (attempt && (attempt.generation !== item.generation || Date.now() > attempt.expires)) return { reply };
+        const nextGeneration = item.generation + Number(automatic);
+        if (attempt && (attempt.generation !== nextGeneration || Date.now() > attempt.expires)) return { reply };
         if (!attempt && message[1] === 1) {
-            // Prune expired ungranted attempts; retain granted transcripts for exact
-            // retries. A newly requested nonce invalidates older generations.
             check(item.generation < 0xffffffff, 'Generation exhausted', 409);
-            item.generation++; saveFactory(item);
+            let automaticSchema;
+            if (automatic) {
+                // A hello names the factory device, but carries no schema version.
+                const schemas = all('SELECT version FROM schemas WHERE product=? LIMIT 2', item.product);
+                if (schemas.length !== 1) return { reply };
+                automaticSchema = schemas[0].version;
+            } else {
+                item.generation++;
+                saveFactory(item);
+            }
+            const generation = automatic ? nextGeneration : item.generation;
             const challenge = Buffer.alloc(92); message.copy(challenge); challenge[1] = 2;
-            challenge.writeUInt32BE(item.generation, 24); randomBytes(16).copy(challenge, 28);
+            challenge.writeUInt32BE(generation, 24); randomBytes(16).copy(challenge, 28);
             Buffer.from(gateway, 'hex').copy(challenge, 44); randomBytes(16).copy(challenge, 76);
-            attempt = { challenge: challenge.toString('hex'), generation: item.generation, expires: Date.now() + 10 * 60000 };
+            attempt = { challenge: challenge.toString('hex'), generation, expires: Date.now() + 10 * 60000, automaticSchema };
             run('DELETE FROM attempts WHERE device=?', id);
             run('INSERT INTO attempts VALUES(?,?,?,?)', id, nonce, gateway, JSON.stringify(attempt));
         }
@@ -196,6 +207,15 @@ function createSensorService(store, config) {
         const challenge = Buffer.from(attempt.challenge, 'hex');
         if (!timingSafeEqual(message.subarray(24), authenticator(item.factory_key, challenge, 1))) return { reply: { ...reply, decision: 'reject' } };
         if (!attempt.operation) {
+            if (automatic) {
+                if (!attempt.automaticSchema) return { reply: { ...reply, decision: 'reject' } };
+                // Commit the first asset binding only after the factory proof. Queue
+                // its schema before the pair operation so the first reading can decode.
+                item.gateway = gateway; item.asset = item.serial; item.binding = randomId();
+                item.schema = attempt.automaticSchema; item.status = 'authorised'; item.generation = attempt.generation;
+                saveFactory(item);
+                enqueue(gateway, decode(get('SELECT data FROM schemas WHERE product=? AND version=?', item.product, item.schema)));
+            }
             const keys = operationalKeys(item.factory_key, challenge);
             attempt.operation = enqueue(gateway, { type: 'pair', device: id, generation: item.generation, product: item.product,
                 binding: item.binding, uplink: keys.subarray(0, 16).toString('hex'), downlink: keys.subarray(16).toString('hex') });

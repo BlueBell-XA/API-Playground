@@ -24,13 +24,18 @@ No Gateway firmware change is required.
 5. Import the approved measurement schema. For the radar pilot, use
    `config/radar-schema.json` from the sensor repository. Product/schema pairs
    and common measurement ID definitions are immutable once admitted.
-6. Select the sensor, its approved Gateway, asset name and schema version.
-   Select **Authorise pairing**. Authorisation queues schema delivery; it does
-   not grant LoRa access without a valid factory proof.
-7. Double-tap the Gateway's physical button to open its LoRa window. Hold the
+6. Double-tap the approved Gateway's physical button to open its LoRa window. Hold the
    sensor's application button for 3–8 seconds, then release. The sensor and
    Gateway retry the exchange. Inspect Gateway progress, operation results,
    sensor-confirmed registration and recent readings in the console.
+
+The first successful LoRa pairing of a factory-registered sensor uses its
+factory serial as the asset name and its product's sole admitted schema. The
+binding is committed after the factory proof succeeds. The optional
+**Authorise pairing** form supports a custom asset name or an explicit schema
+choice when several schemas have been admitted for the product. A sensor that
+was already paired can pair again on the same Gateway at a newer generation.
+Its asset and historical readings are retained.
 
 The pilot profile reports every 3600 seconds. Manually triggering the sensor
 can provide another immediate reading. The server profile uses a 3600-second
@@ -38,10 +43,10 @@ default and maximum; remote reporting-interval configuration is not implemented.
 
 ## Authentication, persistence and revocation
 
-The administrator explicitly assigns a factory-registered sensor to a Gateway
-fingerprint. An open physical window alone grants no access. The server checks
-that assignment, authenticates the sensor proof against the complete V2 context,
-and derives distinct operational keys with HKDF-SHA256. The factory key is never
+The server checks the factory registry and Gateway eligibility, authenticates
+the sensor proof against the complete V2 context, and derives distinct operational
+keys with HKDF-SHA256. A revoked sensor still requires deliberate restoration by
+an administrator. An existing assignment remains scoped to its Gateway. The factory key is never
 sent to the Gateway. Challenge, grant, generations and operation IDs are durable.
 Exact retries do not rotate keys or advance counters. A new sensor nonce advances
 the generation; obsolete proofs cannot obtain a grant.
