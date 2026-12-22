@@ -119,10 +119,14 @@ function management(app, store, dispatcher, config, version) {
     route('post', '/sensor-firmware/:gateway/assignments/:id/cancel', req =>
         dispatcher.sensors.firmware.cancel(req.params.gateway, req.params.id));
     route('put', '/sensors/config', async req => dispatcher.sensors.setEnabled((await json(req)).enabled));
+    route('put', '/sensor-sites/gateways/:gateway', async req => dispatcher.sensors.assignSite(req.params.gateway, await json(req)));
+    route('post', '/sensor-sites/assets', async req => dispatcher.sensors.createAsset(await json(req)));
     route('put', '/factory/sensors/:device', async req => dispatcher.sensors.reserve(req.params.device, await json(req)));
     route('put', '/factory/sensors/:device/completion', async req => dispatcher.sensors.complete(req.params.device, await json(req)));
     route('post', '/sensor-schemas', async req => dispatcher.sensors.putSchema(await json(req)));
     route('put', '/sensors/:device/assignment', async req => dispatcher.sensors.assign(req.params.device, await json(req)));
+    route('put', '/sensors/:device/asset', async req => dispatcher.sensors.linkAsset(req.params.device, await json(req)));
+    route('post', '/sensors/:device/unlink', req => dispatcher.sensors.unlink(req.params.device));
     route('post', '/sensors/:device/revoke', req => dispatcher.sensors.revoke(req.params.device));
     const scrubber = () => deploymentRedactor(store.config(), config);
     function cleanEntries(entries) {

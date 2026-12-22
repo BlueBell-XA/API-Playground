@@ -8,8 +8,11 @@ for (const [name, finding] of Object.entries(report.vulnerabilities)) {
     const serious = advisories.filter(cause => ['high', 'critical'].includes(cause.severity));
     if (!serious.length) continue;
     // The image removes the bundled npm CLI and its private dependency tree.
-    if (name === 'tar' && serious.every(cause => cause.severity === 'high') &&
-        finding.nodes.every(path => path === 'node_modules/npm/node_modules/tar')) {
+    const removedCliAdvisories = name === 'tar' || (name === 'promzard' && serious.every(cause =>
+        cause.url === 'https://github.com/advisories/GHSA-fc4x-77cm-c82f'));
+    // container-test verifies that the bundled npm dependency tree is absent.
+    if (removedCliAdvisories && serious.every(cause => cause.severity === 'high') && finding.nodes.length &&
+        finding.nodes.every(path => path === `node_modules/npm/node_modules/${name}`)) {
         console.log('Build-only npm CLI: ' + serious.map(cause => cause.url).join(', '));
         continue;
     }

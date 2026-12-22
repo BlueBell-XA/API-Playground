@@ -146,21 +146,43 @@
       <ul><li v-for="schema in state.schemas" :key="schema.product+':'+schema.schema">Product {{ schema.product }} · schema {{ schema.schema }} · {{ schema.fields.length }} fields</li></ul>
     </section>
     <section class="pg-card">
-      <h2>Optional sensor assignment</h2>
-      <p>Factory-registered sensors can pair from the Gateway's LoRa window. Use this form to choose a custom asset name or schema before pairing.</p>
-      <form @submit.prevent="assign">
-        <label>Sensor <select v-model="assignment.device" required><option value="">Select sensor</option><option v-for="sensor in state.sensors" :key="sensor.device" :value="sensor.device">{{ sensor.serial }} · {{ sensor.device }}</option></select></label>
-        <label>Gateway <select v-model="assignment.gateway" required><option value="">Select approved Gateway</option><option v-for="gateway in gateways" :key="gateway.id" :value="gateway.id">{{ gateway.name || gateway.id }}</option></select></label>
-        <label>Asset name <input v-model="assignment.asset" maxlength="80" required></label>
-        <label>Schema version <input v-model.number="assignment.schema" type="number" min="1" max="65535" required></label>
-        <button class="primary" :disabled="busy">Authorise pairing</button>
+      <h2>Gateway sites</h2>
+      <form @submit.prevent="assignSite">
+        <label>Gateway <select v-model="gatewaySite.gateway" required><option value="">Select approved Gateway</option><option v-for="gateway in gateways" :key="gateway.id" :value="gateway.id">{{ gateway.name || gateway.id }}</option></select></label>
+        <label>Customer <input v-model="gatewaySite.customer" maxlength="80" required></label>
+        <label>Site <input v-model="gatewaySite.site" maxlength="80" required></label>
+        <button class="primary" :disabled="busy">Assign Gateway to site</button>
       </form>
+      <ul><li v-for="gateway in state.gateway_sites" :key="gateway.gateway">{{ gateway.customer }} · {{ gateway.site }} · <code>{{ gateway.gateway }}</code></li></ul>
+    </section>
+    <section class="pg-card">
+      <h2>Site assets</h2>
+      <form @submit.prevent="createAsset">
+        <label>Customer site <select v-model="newAsset.siteKey" required><option value="">Select site</option><option v-for="site in sites" :key="site.key" :value="site.key">{{ site.customer }} · {{ site.site }}</option></select></label>
+        <label>Asset name <input v-model="newAsset.name" maxlength="80" required></label>
+        <button class="primary" :disabled="busy">Create asset</button>
+      </form>
+      <section v-for="asset in state.assets" :key="asset.id">
+        <h3>{{ asset.name }}</h3>
+        <p>{{ asset.customer }} · {{ asset.site }}</p>
+        <div v-for="reading in asset.properties" :key="reading.device">
+          <p>{{ sensorLabel(reading.device) }}</p>
+          <ul><li v-for="field in reading.fields" :key="field.id">{{ field.id }} · {{ field.value ?? 'Unavailable' }} <span v-if="field.unit">(unit {{ field.unit }})</span></li></ul>
+        </div>
+        <p v-if="!asset.properties.length">No linked readings</p>
+      </section>
     </section>
     <section v-for="sensor in state.sensors" :key="sensor.device" class="pg-card">
       <h2>{{ sensor.serial }}</h2>
       <p><code>{{ sensor.device }}</code> · {{ sensor.state }} · {{ sensor.status }} · generation {{ sensor.generation }}</p>
       <p v-if="sensor.gateway">Asset: {{ sensor.asset }} · Gateway <code>{{ sensor.gateway }}</code></p>
+      <p v-if="sensor.site">{{ sensor.site.customer }} · {{ sensor.site.site }}<span v-if="!sensor.asset_id"> · No asset linked</span></p>
+      <form v-if="sensor.status === 'authorised' && sensor.site" @submit.prevent="linkAsset(sensor)">
+        <label>Asset <select v-model="assetChoice[sensor.device]" required><option value="">Select asset at this site</option><option v-for="asset in assetsAt(sensor.site)" :key="asset.id" :value="asset.id">{{ asset.name }}</option></select></label>
+        <button :disabled="busy">Link sensor to asset</button>
+      </form>
       <button v-if="sensor.state === 'reserved'" :disabled="busy" @click="complete(sensor)">Mark factory partition programmed</button>
+      <button v-if="sensor.status === 'authorised'" :disabled="busy" @click="unlink(sensor)">Remove from site</button>
       <button v-if="sensor.status === 'authorised'" :disabled="busy" @click="revoke(sensor)">Revoke sensor</button>
     </section>
     <section class="pg-card">
@@ -182,8 +204,9 @@
 <script>
 export default {
     mixins:[pg],
-    data:()=>({ live:true, state:{enabled:false,sensors:[],schemas:[],gateways:[],operations:[],readings:[]}, gateways:[],
-        assignment:{device:'',gateway:'',asset:'',schema:1}, remoteGateway:'', remoteTarget:'', remoteAction:'gateway.status',
+    data:()=>({ live:true, state:{enabled:false,sensors:[],schemas:[],gateways:[],gateway_sites:[],assets:[],operations:[],readings:[]}, gateways:[],
+        gatewaySite:{gateway:'',customer:'',site:''}, newAsset:{siteKey:'',name:''}, assetChoice:{},
+        remoteGateway:'', remoteTarget:'', remoteAction:'gateway.status',
         remote:{gateway:null,inventory:[],commands:[],metrics:[]}, remoteExpiry:60, remoteSlot:0, firmwareVersion:'',
         gatewaySounds:[['sound_startup','Startup sound'],['sound_button','Button sound'],['sound_alerts','Alert sounds']],
         gatewaySettings:{}, gatewaySettingsKnown:false,
@@ -192,6 +215,12 @@ export default {
         sensorFirmware:{file:'',hardware_revision:'',version:'',fuota_profile:'direct'},
         sensorFirmwareTarget:'', sensorFirmwareRelease:'', sensorFirmwareRequest:null }),
     computed:{
+        sites() {
+            return [...new Map((this.state.gateway_sites ?? []).map(site => {
+                const key = JSON.stringify([site.customer, site.site])
+                return [key, { ...site, key }]
+            })).values()]
+        },
         sensorFirmwareChoices() {
             const sensor = this.remoteTargets.find(item => item.device === this.sensorFirmwareTarget)
             if (!sensor?.firmware) return []
@@ -221,6 +250,8 @@ export default {
         }
     },
     methods:{
+        sensorLabel(id) { return this.state.sensors.find(sensor => sensor.device === id)?.serial ?? id },
+        assetsAt(site) { return (this.state.assets ?? []).filter(asset => asset.customer === site.customer && asset.site === site.site) },
         faultSource(event) { return event.sensor === '0000000000000000' ? 'Gateway' : `Sensor ${event.sensor.slice(-12)}` },
         faultDescription(event) {
             if (event.code === 16 && Number.isInteger(event.detail)) {
@@ -397,8 +428,19 @@ export default {
             if (!window.confirm('Has this exact sensor factory partition been programmed and read back successfully?')) return
             await this.act(async()=>{ await request('/factory/sensors/'+sensor.device+'/completion','PUT',sensor); await this.load() }, 'Factory registration completed')
         },
-        async assign() {
-            await this.act(async()=>{ await request('/sensors/'+this.assignment.device+'/assignment','PUT',this.assignment); await this.load() }, 'Sensor authorised. Open the Gateway LoRa window, then hold the sensor button for 3–8 seconds and release.')
+        async assignSite() {
+            await this.act(async()=>{ await request('/sensor-sites/gateways/'+this.gatewaySite.gateway,'PUT',this.gatewaySite); await this.load() }, 'Gateway assigned to site')
+        },
+        async createAsset() {
+            const { customer, site } = this.sites.find(site => site.key === this.newAsset.siteKey)
+            await this.act(async()=>{ await request('/sensor-sites/assets','POST',{ customer, site, name:this.newAsset.name }); await this.load() }, 'Asset created')
+        },
+        async linkAsset(sensor) {
+            await this.act(async()=>{ await request('/sensors/'+sensor.device+'/asset','PUT',{ asset:this.assetChoice[sensor.device] }); await this.load() }, 'Sensor linked to asset')
+        },
+        async unlink(sensor) {
+            if (!window.confirm('Remove this sensor from the site? The Gateway applies removal on its next successful heartbeat.')) return
+            await this.act(async()=>{ await request('/sensors/'+sensor.device+'/unlink','POST'); await this.load() }, 'Site removal queued')
         },
         async revoke(sensor) {
             if (!window.confirm('Revoke this sensor? The Gateway applies revocation on its next successful heartbeat.')) return

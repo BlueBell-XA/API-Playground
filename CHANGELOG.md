@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0-rc.5
+
+- Assign approved Gateways to customer sites, then link paired sensors to site assets. Several sensors can contribute readings to one asset.
+- Reconcile sensor factory resets over Gateway sync and queue old-Gateway removal when a verified sensor moves between sites.
+
 ## 1.4.0-rc.4
 
 - Pair factory-registered sensors over LoRa without a separate portal assignment. The first pairing binds the sensor to its approved Gateway only after a valid factory proof.

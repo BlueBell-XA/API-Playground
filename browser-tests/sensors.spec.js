@@ -3,7 +3,7 @@
 const { test, expect } = require('@playwright/test');
 const { randomBytes } = require('node:crypto');
 
-test('registers a private factory bundle, admits a schema and explicitly authorises a Gateway', async ({ page, request }) => {
+test('registers a private factory sensor and creates a customer asset on an assigned Gateway site', async ({ page, request }) => {
     const gateway = randomBytes(32).toString('hex');
     const device = '02' + randomBytes(5).toString('hex');
     const factory = { device, serial: 'BROWSER-' + randomBytes(4).toString('hex'), product: 257,
@@ -28,15 +28,16 @@ test('registers a private factory bundle, admits a schema and explicitly authori
     await expect(page.getByRole('button', { name: 'Mark factory partition programmed', exact: true })).toHaveCount(0);
     await page.getByLabel('Admit schema JSON').setInputFiles({ name: 'schema.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(schema)) });
     await expect(page.getByText('Product 257 · schema 1 · 1 fields', { exact: true })).toBeVisible();
-    await page.getByRole('combobox', { name: 'Sensor', exact: true }).selectOption(device);
     await page.getByRole('combobox', { name: 'Gateway', exact: true }).selectOption(gateway);
+    await page.getByLabel('Customer', { exact: true }).fill('Test dairy');
+    await page.getByLabel('Site', { exact: true }).fill('Main shed');
+    await page.getByRole('button', { name: 'Assign Gateway to site', exact: true }).click();
+    await expect(page.getByText('Gateway assigned to site', { exact: true })).toBeVisible();
+    await page.getByLabel('Customer site', { exact: true }).selectOption({ label: 'Test dairy · Main shed' });
     await page.getByLabel('Asset name', { exact: true }).fill('Test tank');
-    await page.getByRole('button', { name: 'Authorise pairing', exact: true }).click();
-    await expect(page.getByText(/Asset: Test tank/)).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Revoke sensor', exact: true })).toBeVisible();
-    page.once('dialog', dialog => dialog.accept());
-    await page.getByRole('button', { name: 'Revoke sensor', exact: true }).click();
-    await expect(page.getByText('Revocation queued', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Create asset', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Test tank', exact: true })).toBeVisible();
+    await expect(page.getByText(/registered · unassigned · generation 0/)).toBeVisible();
     await page.getByRole('button', { name: 'Disable sensor service', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Enable sensor service', exact: true })).toBeVisible();
     await expect(page.locator('main.pg')).not.toContainText(factory.candidate_key);

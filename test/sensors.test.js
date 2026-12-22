@@ -94,6 +94,8 @@ test('LoRa pairing binds an unassigned factory sensor only after its verified pr
     f.service.complete(device, factory);
     assert.equal(f.service.heartbeat(gateway, pairing(hello)).sensor_sync.pairing.decision, 'reject');
     f.service.putSchema(schema);
+    assert.equal(f.service.heartbeat(gateway, pairing(hello)).sensor_sync.pairing.decision, 'reject');
+    f.service.assignSite(gateway, { customer: 'Dairy A', site: 'Barn' });
     const ble = pairing(hello);
     ble.pairing.route = 'ble';
     assert.equal(f.service.heartbeat(gateway, ble).sensor_sync.pairing.decision, 'reject');
@@ -117,7 +119,8 @@ test('LoRa pairing binds an unassigned factory sensor only after its verified pr
     assert.equal(acceptedProof.pairing, undefined);
     const sensor = f.service.view().sensors[0];
     assert.equal(sensor.gateway, gateway);
-    assert.equal(sensor.asset, factory.serial);
+    assert.equal(sensor.asset, null);
+    assert.deepEqual(sensor.site, { customer: 'Dairy A', site: 'Barn' });
     assert.equal(sensor.generation, 1);
     assert.equal(sensor.status, 'authorised');
     ack(f.service, acceptedProof.operation);
@@ -129,6 +132,78 @@ test('LoRa pairing binds an unassigned factory sensor only after its verified pr
     assert.equal(f.service.heartbeat(other, pairing(hello)).sensor_sync.pairing.decision, 'reject');
     f.service.revoke(device);
     assert.equal(f.service.heartbeat(gateway, pairing(hello)).sensor_sync.pairing.decision, 'reject');
+});
+
+test('site assets accept several sensors and a cross-site move retires only the old registration', t => {
+    const f = fixture(t);
+    const a = { customer: 'Dairy A', site: 'Barn' }, b = { customer: 'Dairy B', site: 'Plant' };
+    f.service.assignSite(gateway, a); f.service.assignSite(other, b);
+    const vat = f.service.createAsset({ ...a, name: 'Milk vat' });
+    const tank = f.service.createAsset({ ...b, name: 'Water tank' });
+    const second = '020304050608';
+    const factorySecond = { ...factory, device: second, serial: 'SECOND-SENSOR' };
+    f.service.reserve(device, factory); f.service.complete(device, factory);
+    f.service.reserve(second, factorySecond); f.service.complete(second, factorySecond);
+    f.service.putSchema(schema);
+    function pairOn(target, sensor, attempt) {
+        const packet = Buffer.concat([Buffer.from([0x2e, 1]), Buffer.from(sensor, 'hex'), Buffer.alloc(16, attempt)]);
+        const challenge = f.service.heartbeat(target, pairing(packet.toString('hex'))).sensor_sync.pairing.message;
+        const proof = prove(challenge).message;
+        let sync = f.service.heartbeat(target, pairing(proof)).sensor_sync;
+        while (sync.operation.type !== 'pair') {
+            sync = f.service.heartbeat(target, { ...pairing(proof),
+                result: { id: sync.operation.id, state: 'applied' } }).sensor_sync;
+        }
+        const operation = sync.operation;
+        const profile = f.service.heartbeat(target, { version: 1, result: { id: operation.id, state: 'applied' } }).sensor_sync.operation;
+        f.service.heartbeat(target, { version: 1, result: { id: profile.id, state: 'applied' } });
+        return operation;
+    }
+    function read(target, op, counter, value) {
+        return f.service.telemetry(target, { version: 1, data_loss_total: '0', records: [{
+            device: op.device, generation: op.generation, binding: op.binding, counter: String(counter),
+            product: 257, schema: 1, observed_utc: 1, rssi_dbm: -60, status: 'decoded',
+            fields: [{ id: 257, kind: 0, unit: 1, quality: 0, value }]
+        }] });
+    }
+    const original = pairOn(gateway, device, 3);
+    const partner = pairOn(gateway, second, 4);
+    assert.throws(() => f.service.linkAsset(device, { asset: tank.id }), /this sensor’s site/);
+    f.service.linkAsset(device, { asset: vat.id }); f.service.linkAsset(second, { asset: vat.id });
+    read(gateway, original, 1, 450); read(gateway, partner, 1, 650);
+    let view = f.service.view();
+    assert.deepEqual(view.assets.find(asset => asset.id === vat.id).properties.map(value => value.device).sort(), [device, second]);
+
+    const moved = pairOn(other, device, 5);
+    assert.equal(moved.generation, 2);
+    assert.notEqual(moved.binding, original.binding);
+    const deviceNow = f.service.view().sensors.find(sensor => sensor.device === device);
+    assert.deepEqual(deviceNow.site, b);
+    assert.equal(deviceNow.asset_id, null);
+    const removal = f.service.heartbeat(gateway, { version: 1 }).sensor_sync.operation;
+    assert.deepEqual([removal.type, removal.device, removal.generation], ['remove', device, 2]);
+    assert.equal(f.service.heartbeat(gateway, { version: 1 }).sensor_sync.operation.id, removal.id);
+    f.service.linkAsset(device, { asset: tank.id });
+    read(other, moved, 1, 750);
+    view = f.service.view();
+    assert.deepEqual(view.assets.find(asset => asset.id === vat.id).properties.map(value => value.device), [second]);
+    assert.deepEqual(view.readings.filter(reading => reading.device === device).map(reading => [reading.asset_id, reading.site]),
+        [[tank.id,b],[vat.id,a]]);
+
+    const oldReset = { device, generation: 1, state: 'factory_reset' };
+    f.service.heartbeat(gateway, { version: 1, registrations: [oldReset] });
+    assert.equal(f.service.view().sensors.find(sensor => sensor.device === device).gateway, other);
+    f.service.heartbeat(other, { version: 1, registrations: [{ ...oldReset, generation: 2 }] });
+    assert.equal(f.service.view().sensors.find(sensor => sensor.device === device).status, 'unassigned');
+    assert.equal(f.service.view().readings.length, 3);
+    assert.equal(f.service.heartbeat(other, { version: 1 }).sensor_sync.operation, undefined);
+
+    const returned = pairOn(other, device, 6);
+    assert.equal(returned.generation, 3);
+    assert.equal(f.service.view().sensors.find(sensor => sensor.device === device).asset_id, null);
+    f.service.unlink(device);
+    assert.equal(f.service.heartbeat(other, { version: 1 }).sensor_sync.operation.type, 'remove');
+    assert.equal(f.service.view().sensors.find(sensor => sensor.device === device).site, null);
 });
 
 test('exact challenges, grants and operations survive restart; proof authenticates the complete context', t => {
