@@ -158,7 +158,7 @@
     <section class="pg-card">
       <h2>Site assets</h2>
       <form @submit.prevent="createAsset">
-        <label>Customer site <select v-model="newAsset.siteKey" required><option value="">Select site</option><option v-for="site in sites" :key="site.key" :value="site.key">{{ site.customer }} · {{ site.site }}</option></select></label>
+        <label>Customer site <select aria-label="Customer site" v-model="newAsset.siteKey" required><option value="">Select site</option><option v-for="site in sites" :key="site.key" :value="site.key">{{ site.customer }} · {{ site.site }}</option></select></label>
         <label>Asset name <input v-model="newAsset.name" maxlength="80" required></label>
         <button class="primary" :disabled="busy">Create asset</button>
       </form>

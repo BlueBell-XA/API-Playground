@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0-rc.6
+
+- Give the customer-site selector a reliable accessible name and verify the commissioning dashboard in Chromium.
+
 ## 1.4.0-rc.5
 
 - Assign approved Gateways to customer sites, then link paired sensors to site assets. Several sensors can contribute readings to one asset.
