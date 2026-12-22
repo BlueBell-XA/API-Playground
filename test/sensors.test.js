@@ -141,10 +141,11 @@ test('site assets accept several sensors and a cross-site move retires only the 
     const vat = f.service.createAsset({ ...a, name: 'Milk vat' });
     const tank = f.service.createAsset({ ...b, name: 'Water tank' });
     const second = '020304050608';
-    const factorySecond = { ...factory, device: second, serial: 'SECOND-SENSOR' };
+    const factorySecond = { ...factory, device: second, serial: 'SECOND-SENSOR', product: 258 };
+    const secondSchema = { ...schema, product: 258, fields: [{ ...schema.fields[0], id: 300, unit: 4 }] };
     f.service.reserve(device, factory); f.service.complete(device, factory);
     f.service.reserve(second, factorySecond); f.service.complete(second, factorySecond);
-    f.service.putSchema(schema);
+    f.service.putSchema(schema); f.service.putSchema(secondSchema);
     function pairOn(target, sensor, attempt) {
         const packet = Buffer.concat([Buffer.from([0x2e, 1]), Buffer.from(sensor, 'hex'), Buffer.alloc(16, attempt)]);
         const challenge = f.service.heartbeat(target, pairing(packet.toString('hex'))).sensor_sync.pairing.message;
@@ -160,10 +161,11 @@ test('site assets accept several sensors and a cross-site move retires only the 
         return operation;
     }
     function read(target, op, counter, value) {
+        const { fields: [field] } = op.product === factorySecond.product ? secondSchema : schema;
         return f.service.telemetry(target, { version: 1, data_loss_total: '0', records: [{
             device: op.device, generation: op.generation, binding: op.binding, counter: String(counter),
-            product: 257, schema: 1, observed_utc: 1, rssi_dbm: -60, status: 'decoded',
-            fields: [{ id: 257, kind: 0, unit: 1, quality: 0, value }]
+            product: op.product, schema: 1, observed_utc: 1, rssi_dbm: -60, status: 'decoded',
+            fields: [{ id: field.id, kind: field.kind, unit: field.unit, quality: 0, value }]
         }] });
     }
     const original = pairOn(gateway, device, 3);
@@ -172,7 +174,9 @@ test('site assets accept several sensors and a cross-site move retires only the 
     f.service.linkAsset(device, { asset: vat.id }); f.service.linkAsset(second, { asset: vat.id });
     read(gateway, original, 1, 450); read(gateway, partner, 1, 650);
     let view = f.service.view();
-    assert.deepEqual(view.assets.find(asset => asset.id === vat.id).properties.map(value => value.device).sort(), [device, second]);
+    const properties = view.assets.find(asset => asset.id === vat.id).properties;
+    assert.deepEqual(properties.map(value => value.device).sort(), [device, second]);
+    assert.deepEqual(properties.map(value => value.fields[0].id).sort((left,right) => left - right), [257,300]);
 
     const moved = pairOn(other, device, 5);
     assert.equal(moved.generation, 2);
