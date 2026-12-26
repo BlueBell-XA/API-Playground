@@ -70,7 +70,12 @@ function createSensorService(store, config) {
         CREATE TABLE IF NOT EXISTS operations (sequence INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, gateway TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS registrations (device TEXT, generation INTEGER, gateway TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(device,generation));
         CREATE TABLE IF NOT EXISTS readings (device TEXT, generation INTEGER, counter TEXT, gateway TEXT NOT NULL, data TEXT NOT NULL, received TEXT NOT NULL, PRIMARY KEY(device,generation,counter));
-        CREATE TABLE IF NOT EXISTS gateway_state (gateway TEXT PRIMARY KEY, data TEXT NOT NULL);`);
+        CREATE TABLE IF NOT EXISTS gateway_state (gateway TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS gateway_sites (gateway TEXT PRIMARY KEY, customer TEXT NOT NULL, site TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS site_assets (id TEXT PRIMARY KEY, customer TEXT NOT NULL, site TEXT NOT NULL, name TEXT NOT NULL,
+            UNIQUE(customer,site,name));
+        CREATE TABLE IF NOT EXISTS reading_assets (device TEXT, generation INTEGER, counter TEXT, asset TEXT NOT NULL,
+            PRIMARY KEY(device,generation,counter));`);
     const get = (sql, ...args) => db.prepare(sql).get(...args);
     const all = (sql, ...args) => db.prepare(sql).all(...args);
     const run = (sql, ...args) => db.prepare(sql).run(...args);
@@ -86,6 +91,8 @@ function createSensorService(store, config) {
     const remote = createRemoteManagement({ get, all, run, factory, approved: id => store.device(id)?.status === 'approved' });
     const firmware = createSensorFirmware({ get, all, run, transaction, factory, store });
     const saveFactory = item => run('UPDATE factory SET data=? WHERE device=?', JSON.stringify(item), item.device);
+    const gatewaySite = gateway => get('SELECT customer,site FROM gateway_sites WHERE gateway=?', gateway);
+    const sameSite = (left, right) => Boolean(left && right && left.customer === right.customer && left.site === right.site);
     const enabled = () => Boolean(get('SELECT enabled FROM sensor_settings WHERE id=1').enabled);
     function enqueue(gateway, value) {
         const operation = { ...value, id: randomId() };
@@ -145,8 +152,88 @@ function createSensorService(store, config) {
             check(!item.asset || item.asset === input.asset.trim(), 'Existing asset binding cannot be silently changed', 409);
             const repeated = item.status === 'authorised' && item.schema === input.schema;
             item.gateway = input.gateway; item.asset = input.asset.trim(); item.schema = input.schema;
-            item.binding ||= randomId(); item.status = 'authorised'; saveFactory(item);
+            item.binding ||= randomId(); item.status = 'authorised';
+            item.site = gatewaySite(item.gateway) ?? null; saveFactory(item);
             if (!repeated) enqueue(item.gateway, schema);
+            return publicFactory(item);
+        });
+    }
+    function assignSite(gateway, input) {
+        check(hex(gateway, 32) && store.device(gateway)?.status === 'approved', 'An approved Gateway is required');
+        const customer = typeof input?.customer === 'string' ? input.customer.trim() : '';
+        const site = typeof input?.site === 'string' ? input.site.trim() : '';
+        check(customer && site && customer.length <= 80 && site.length <= 80 &&
+            !/[\x00-\x1f\x7f]/.test(customer + site), 'Customer and site names are required');
+        return transaction(() => {
+            const previous = gatewaySite(gateway);
+            const active = all('SELECT data FROM factory').map(decode).filter(item => item.gateway === gateway && item.status === 'authorised');
+            check(!previous || (previous.customer === customer && previous.site === site) || !active.length,
+                'Unlink the Gateway’s active sensors before changing its site', 409);
+            run('INSERT INTO gateway_sites VALUES(?,?,?) ON CONFLICT(gateway) DO UPDATE SET customer=excluded.customer,site=excluded.site', gateway, customer, site);
+            for (const item of active) {
+                item.site = { customer, site };
+                saveFactory(item);
+            }
+            return { gateway, customer, site };
+        });
+    }
+    function createAsset(input) {
+        const value = key => typeof input?.[key] === 'string' ? input[key].trim() : '';
+        const customer = value('customer'), site = value('site'), name = value('name');
+        check([customer,site,name].every(text => text.length > 0 && text.length <= 80 && !/[\x00-\x1f\x7f]/.test(text)),
+            'Customer, site and asset names are required');
+        return transaction(() => {
+            const existing = get('SELECT * FROM site_assets WHERE customer=? AND site=? AND name=?', customer, site, name);
+            if (existing) return existing;
+            check(get('SELECT count(*) AS count FROM site_assets').count < 1000, 'Asset registry full', 503);
+            const id = randomId();
+            run('INSERT INTO site_assets VALUES(?,?,?,?)', id, customer, site, name);
+            return { id, customer, site, name };
+        });
+    }
+    function linkAsset(id, input) {
+        return transaction(() => {
+            const item = factory(id);
+            check(item?.status === 'authorised' && item.site, 'Pair the sensor to a site Gateway first', 409);
+            check(hex(input?.asset, 16), 'An asset is required');
+            const asset = get('SELECT * FROM site_assets WHERE id=?', input.asset);
+            check(sameSite(item.site, asset), 'Select an asset from this sensor’s site', 409);
+            item.asset = asset.name; item.asset_id = asset.id;
+            saveFactory(item);
+            const registration = decode(get('SELECT data FROM registrations WHERE device=? AND generation=?', id, item.generation));
+            if (registration) {
+                registration.site ??= item.site;
+                registration.asset = asset.name; registration.asset_id = asset.id;
+                run('UPDATE registrations SET data=? WHERE device=? AND generation=?', JSON.stringify(registration), id, item.generation);
+            }
+            return publicFactory(item);
+        });
+    }
+    function cancelSensorWork(gateway, id) {
+        for (const row of all("SELECT id,data FROM operations WHERE gateway=? AND state='pending'", gateway)) {
+            const operation = JSON.parse(row.data);
+            if (operation.device === id && operation.type !== 'remove')
+                run("UPDATE operations SET state='cancelled' WHERE id=?", row.id);
+        }
+    }
+    function clearSite(item) {
+        item.asset = null; item.asset_id = null;
+        item.binding = null;
+        item.site = null; item.gateway = null; item.status = 'unassigned';
+        saveFactory(item);
+        run('DELETE FROM attempts WHERE device=?', item.device);
+    }
+    function unlink(id) {
+        return transaction(() => {
+            const item = factory(id);
+            check(item?.state === 'registered' && item.status !== 'revoked', 'Sensor is unavailable to unlink', 409);
+            if (item.gateway && item.status === 'authorised') {
+                check(item.generation < 0xffffffff, 'Generation exhausted', 409);
+                item.generation++;
+                cancelSensorWork(item.gateway, id);
+                enqueue(item.gateway, { type: 'remove', device: id, generation: item.generation });
+                clearSite(item);
+            }
             return publicFactory(item);
         });
     }
@@ -175,18 +262,34 @@ function createSensorService(store, config) {
         if (message[0] !== 0x2e || !((message[1] === 1 && message.length === 24) || (message[1] === 3 && message.length === 40))) return { reply };
         const id = message.subarray(2, 8).toString('hex'), nonce = message.subarray(8, 24).toString('hex');
         const item = factory(id);
-        if (!deviceId(id) || !nonzero(nonce) || item?.status !== 'authorised' || item.state !== 'registered' || item.gateway !== gateway) return { reply };
+        if (!deviceId(id) || !nonzero(nonce) || item?.state !== 'registered') return { reply };
+        const site = gatewaySite(gateway);
+        const move = item.status === 'authorised' && item.gateway !== gateway && Boolean(gatewaySite(item.gateway));
+        const automatic = pairing.route === 'lora' && Boolean(site) &&
+            ((item.status === 'unassigned' && !item.gateway) || move);
+        if (!automatic && (item.status !== 'authorised' || item.gateway !== gateway)) return { reply };
         let attempt = decode(get('SELECT data FROM attempts WHERE device=? AND nonce=? AND gateway=?', id, nonce, gateway));
-        if (attempt && (attempt.generation !== item.generation || Date.now() > attempt.expires)) return { reply };
+        const nextGeneration = item.generation + Number(automatic);
+        if (attempt && (attempt.generation !== nextGeneration || Date.now() > attempt.expires ||
+            (automatic && (attempt.automaticSite?.customer !== site.customer || attempt.automaticSite?.site !== site.site)))) return { reply };
         if (!attempt && message[1] === 1) {
-            // Prune expired ungranted attempts; retain granted transcripts for exact
-            // retries. A newly requested nonce invalidates older generations.
             check(item.generation < 0xffffffff, 'Generation exhausted', 409);
-            item.generation++; saveFactory(item);
+            let automaticSchema;
+            if (automatic) {
+                // A hello names the factory device, but carries no schema version.
+                const schemas = all('SELECT version FROM schemas WHERE product=? LIMIT 2', item.product);
+                if (!item.schema && schemas.length !== 1) return { reply };
+                automaticSchema = item.schema || schemas[0].version;
+            } else {
+                item.generation++;
+                saveFactory(item);
+            }
+            const generation = automatic ? nextGeneration : item.generation;
             const challenge = Buffer.alloc(92); message.copy(challenge); challenge[1] = 2;
-            challenge.writeUInt32BE(item.generation, 24); randomBytes(16).copy(challenge, 28);
+            challenge.writeUInt32BE(generation, 24); randomBytes(16).copy(challenge, 28);
             Buffer.from(gateway, 'hex').copy(challenge, 44); randomBytes(16).copy(challenge, 76);
-            attempt = { challenge: challenge.toString('hex'), generation: item.generation, expires: Date.now() + 10 * 60000 };
+            attempt = { challenge: challenge.toString('hex'), generation, expires: Date.now() + 10 * 60000,
+                automaticSchema, automaticSite: automatic ? site : undefined };
             run('DELETE FROM attempts WHERE device=?', id);
             run('INSERT INTO attempts VALUES(?,?,?,?)', id, nonce, gateway, JSON.stringify(attempt));
         }
@@ -196,6 +299,22 @@ function createSensorService(store, config) {
         const challenge = Buffer.from(attempt.challenge, 'hex');
         if (!timingSafeEqual(message.subarray(24), authenticator(item.factory_key, challenge, 1))) return { reply: { ...reply, decision: 'reject' } };
         if (!attempt.operation) {
+            if (automatic) {
+                if (!attempt.automaticSchema) return { reply: { ...reply, decision: 'reject' } };
+                // Commit the first asset binding only after the factory proof. Queue
+                // its schema before the pair operation so the first reading can decode.
+                if (move) {
+                    cancelSensorWork(item.gateway, id);
+                    enqueue(item.gateway, { type: 'remove', device: id, generation: attempt.generation });
+                }
+                const retainAsset = sameSite(item.site, site);
+                item.gateway = gateway; item.site = site;
+                if (!retainAsset) { item.asset = null; item.asset_id = null; }
+                if (!retainAsset || !item.binding) item.binding = randomId();
+                item.schema = attempt.automaticSchema; item.status = 'authorised'; item.generation = attempt.generation;
+                saveFactory(item);
+                enqueue(gateway, decode(get('SELECT data FROM schemas WHERE product=? AND version=?', item.product, item.schema)));
+            }
             const keys = operationalKeys(item.factory_key, challenge);
             attempt.operation = enqueue(gateway, { type: 'pair', device: id, generation: item.generation, product: item.product,
                 binding: item.binding, uplink: keys.subarray(0, 16).toString('hex'), downlink: keys.subarray(16).toString('hex') });
@@ -205,7 +324,8 @@ function createSensorService(store, config) {
             attempt.expires = Number.MAX_SAFE_INTEGER;
             run('UPDATE attempts SET data=? WHERE device=? AND nonce=?', JSON.stringify(attempt), id, nonce);
             run('INSERT INTO registrations VALUES(?,?,?,?)', id, item.generation, gateway,
-                JSON.stringify({ binding: item.binding, product: item.product, schema: item.schema }));
+                JSON.stringify({ binding: item.binding, product: item.product, schema: item.schema,
+                    site: item.site ?? null, asset: item.asset, asset_id: item.asset_id ?? null }));
             enqueue(gateway, { type: 'sensor_profile', device: id, generation: item.generation, revision: 1,
                 serial: item.serial, hardware_revision: item.hardware_revision, default_interval_s: 3600, maximum_interval_s: 3600, requested_configuration: 0 });
         }
@@ -215,6 +335,14 @@ function createSensorService(store, config) {
         check(hex(gateway, 32) && store.device(gateway)?.status === 'approved', 'Gateway is not authorised', 403);
         check(input && input.version === 1, 'Unsupported sensor sync version');
         return transaction(() => {
+            const registrations = Array.isArray(input.registrations) ? input.registrations : [];
+            for (const reset of registrations.slice(0, 16)) {
+                if (reset?.state !== 'factory_reset' || !deviceId(reset.device) || !uint32(reset.generation)) continue;
+                const item = factory(reset.device);
+                if (item?.status !== 'authorised' || item.gateway !== gateway || item.generation !== reset.generation) continue;
+                cancelSensorWork(gateway, item.device);
+                clearSite(item);
+            }
             if (input.result) {
                 check(hex(input.result.id, 16) && ['applied','duplicate','unknown','rejected','stale','conflict','full','storage','crypto','quota'].includes(input.result.state), 'Invalid operation result');
                 const operation = decode(get('SELECT data FROM operations WHERE id=? AND gateway=?', input.result.id, gateway));
@@ -260,6 +388,8 @@ function createSensorService(store, config) {
         });
     }
     function telemetry(gateway, input) {
+        if (input?.kind === 'fault') return transaction(() => remote.faultEvent(gateway, input));
+        if (input?.kind === 'fault_state') return transaction(() => remote.faultState(gateway, input));
         if (input && Object.hasOwn(input, 'gateway')) return transaction(() => remote.telemetry(gateway, input));
         check(input && input.version === 1 && counter(input.data_loss_total, true) && Array.isArray(input.records) && input.records.length > 0 && input.records.length <= 2, 'Invalid telemetry envelope');
         return transaction(() => {
@@ -289,6 +419,8 @@ function createSensorService(store, config) {
                 if (!old) {
                     check(get('SELECT count(*) AS count FROM readings').count < 100000, 'Telemetry retention capacity reached', 503);
                     run('INSERT INTO readings VALUES(?,?,?,?,?,?)', record.device, record.generation, record.counter, gateway, canonical, new Date().toISOString());
+                    if (registration.asset_id)
+                        run('INSERT INTO reading_assets VALUES(?,?,?,?)', record.device, record.generation, record.counter, registration.asset_id);
                 }
                 return { device: record.device, generation: record.generation, counter: record.counter };
             });
@@ -303,13 +435,34 @@ function createSensorService(store, config) {
             const observed = sensor.status === 'authorised' && observations.get(key(sensor));
             return observed ? { ...sensor, firmware: { version: observed.version, profile: observed.profile } } : sensor;
         });
+        const latest = all(`WITH ranked AS (
+            SELECT a.asset,r.device,r.data,ROW_NUMBER() OVER (PARTITION BY a.asset,r.device ORDER BY r.rowid DESC) AS position
+            FROM readings r JOIN reading_assets a USING(device,generation,counter) JOIN factory f ON f.device=r.device
+            WHERE json_extract(f.data,'$.status')='authorised' AND json_extract(f.data,'$.asset_id')=a.asset
+                AND json_extract(r.data,'$.status')='decoded'
+                AND json_extract(f.data,'$.generation')=r.generation)
+            SELECT asset,device,data FROM ranked WHERE position=1`);
+        const properties = new Map();
+        for (const entry of latest) {
+            const reading = decode(entry);
+            if (!properties.has(entry.asset)) properties.set(entry.asset, []);
+            properties.get(entry.asset).push({ device: entry.device, observed_utc: reading.observed_utc, fields: reading.fields });
+        }
         return { enabled: enabled(), remote_enabled: remote.enabled(), sensors,
+            assets: all('SELECT * FROM site_assets ORDER BY customer,site,name').map(asset => ({
+                ...asset, properties: properties.get(asset.id) ?? []
+            })),
+            gateway_sites: all('SELECT gateway,customer,site FROM gateway_sites ORDER BY customer,site,gateway'),
             schemas: all('SELECT data FROM schemas ORDER BY product,version').map(decode),
             operations: all('SELECT id,gateway,state,data FROM operations ORDER BY sequence DESC LIMIT 100').map(row => {
                 const operation = JSON.parse(row.data); return { id: row.id, gateway: row.gateway, state: row.state, type: operation.type, device: operation.device ?? null };
             }), gateways: all('SELECT gateway,data FROM gateway_state').map(row => ({ gateway: row.gateway, ...JSON.parse(row.data) })),
-            readings: all('SELECT data,received,gateway FROM readings ORDER BY rowid DESC LIMIT 50').map(row => {
-                return { ...JSON.parse(row.data), received: row.received, gateway: row.gateway };
+            readings: all(`SELECT r.data,r.received,r.gateway,g.data AS registration,a.asset FROM readings r
+                LEFT JOIN registrations g ON g.device=r.device AND g.generation=r.generation
+                LEFT JOIN reading_assets a ON a.device=r.device AND a.generation=r.generation AND a.counter=r.counter
+                ORDER BY r.rowid DESC LIMIT 50`).map(row => {
+                return { ...JSON.parse(row.data), received: row.received, gateway: row.gateway,
+                    site: row.registration ? JSON.parse(row.registration).site ?? null : null, asset_id: row.asset };
             }) };
     }
     const handles = path => [firmwarePath, '/api/command-results'].includes(path.toLowerCase()) ||
@@ -345,7 +498,7 @@ function createSensorService(store, config) {
                 sendJSON(res, error instanceof HttpError ? error.status : 500, { error: error instanceof HttpError ? error.message : 'Sensor service failed' }); }
         }
     }
-    return { reserve, complete, putSchema, assign, revoke, heartbeat, telemetry, view, enabled, handles, handle,
+    return { reserve, complete, putSchema, assign, assignSite, createAsset, linkAsset, unlink, revoke, heartbeat, telemetry, view, enabled, handles, handle,
         firmware: { addRelease: firmware.addRelease, releases: firmware.releases, assignments: firmware.assignments,
             references: firmware.references, assign: (gateway, input) => transaction(() => firmware.assign(gateway, input)),
             cancel: firmware.cancel },

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.4.0-rc.6
+
+- Give the customer-site selector a reliable accessible name and verify the commissioning dashboard in Chromium.
+
+## 1.4.0-rc.5
+
+- Assign approved Gateways to customer sites, then link paired sensors to site assets. Several sensors can contribute readings to one asset.
+- Reconcile sensor factory resets over Gateway sync and queue old-Gateway removal when a verified sensor moves between sites.
+
+## 1.4.0-rc.4
+
+- Pair factory-registered sensors over LoRa without a separate portal assignment. The first pairing binds the sensor to its approved Gateway only after a valid factory proof.
+
+## 1.4.0-rc.3
+
+- Accept Gateway faults independently of heartbeat, store them durably and acknowledge exact retries.
+- Show active faults, recovery history and diagnostic events in Smarta Sensors.
+
+## 1.4.0-rc.2
+
+- Serve compressed radar firmware over FUOTA with compatibility checks and verified recovery.
+
 ## 1.4.0-rc.1
 
 - Add sensor firmware release upload, compatibility checks and per-sensor assignments.

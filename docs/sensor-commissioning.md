@@ -24,13 +24,23 @@ No Gateway firmware change is required.
 5. Import the approved measurement schema. For the radar pilot, use
    `config/radar-schema.json` from the sensor repository. Product/schema pairs
    and common measurement ID definitions are immutable once admitted.
-6. Select the sensor, its approved Gateway, asset name and schema version.
-   Select **Authorise pairing**. Authorisation queues schema delivery; it does
-   not grant LoRa access without a valid factory proof.
-7. Double-tap the Gateway's physical button to open its LoRa window. Hold the
+6. Under **Gateway sites**, assign the approved Gateway to a customer and site.
+   Use **Site assets** to create the assets at that site.
+7. Double-tap the approved Gateway's physical button to open its LoRa window. Hold the
    sensor's application button for 3–8 seconds, then release. The sensor and
    Gateway retry the exchange. Inspect Gateway progress, operation results,
    sensor-confirmed registration and recent readings in the console.
+8. On the paired sensor, select one of its site's assets and click **Link sensor to asset**.
+   A site asset can receive measurements from several sensors. The asset view lists
+   the latest decoded fields from each currently linked sensor.
+
+The first successful LoRa pairing of a factory-registered sensor uses its
+product's sole admitted schema. The site binding is committed after the factory
+proof succeeds. The sensor starts collecting readings while it is unlinked.
+The distinct asset link applies to readings stored after selection. An existing
+sensor can pair again at a newer generation. An active sensor that changes Gateway
+within the same site keeps its explicit asset link. After unlinking, a reported
+factory reset, or a transfer to a different site, the asset must be selected again.
 
 The pilot profile reports every 3600 seconds. Manually triggering the sensor
 can provide another immediate reading. The server profile uses a 3600-second
@@ -38,10 +48,10 @@ default and maximum; remote reporting-interval configuration is not implemented.
 
 ## Authentication, persistence and revocation
 
-The administrator explicitly assigns a factory-registered sensor to a Gateway
-fingerprint. An open physical window alone grants no access. The server checks
-that assignment, authenticates the sensor proof against the complete V2 context,
-and derives distinct operational keys with HKDF-SHA256. The factory key is never
+The server checks the factory registry and Gateway eligibility, authenticates
+the sensor proof against the complete V2 context, and derives distinct operational
+keys with HKDF-SHA256. A revoked sensor still requires deliberate restoration by
+an administrator. The factory key is never
 sent to the Gateway. Challenge, grant, generations and operation IDs are durable.
 Exact retries do not rotate keys or advance counters. A new sensor nonce advances
 the generation; obsolete proofs cannot obtain a grant.
@@ -52,10 +62,15 @@ offline Gateways retain their last committed authorisation until then. Historica
 queued telemetry with an originally valid registration retains its attribution
 and can still drain after revocation. This does not authorise new LoRa traffic.
 
-Changing a sensor to another Gateway or silently rebinding its asset is refused.
-Cross-Gateway transfer, fleet account/tenant ownership, bulk manufacturing,
-direct phone APIs, FUOTA and remote sensor configuration need separate workflows.
-This is a durable single-admin test service, not a complete production portal.
+Pairing with another site-assigned Gateway using a fresh factory proof creates a
+new generation, queues removal on the old Gateway, and preserves old readings
+under their original site and asset. The old Gateway applies removal on its next
+authenticated heartbeat. A factory reset that reaches its Gateway also clears
+the current site link on the next heartbeat. If radio contact fails during reset,
+the sensor clears locally. A maintainer can use **Remove from site** to queue
+unlinking, or a later valid pairing can move the sensor to another Gateway.
+The dashboard is the single-admin Playground bench surface. Customer account
+access and tenant-scoped views belong in the production portal.
 
 ## Endpoints
 
@@ -84,6 +99,10 @@ and the existing same-origin/`x-playground-action: 1` checks:
 - Factory reservation/completion under `/manage/factory/sensors/<device>`.
 - `POST /manage/sensor-schemas` with a schema operation body.
 - `PUT /manage/sensors/<device>/assignment` with `gateway`, `asset`, `schema`.
+- `PUT /manage/sensor-sites/gateways/<gateway>` with `customer`, `site`.
+- `POST /manage/sensor-sites/assets` with `customer`, `site`, `name`.
+- `PUT /manage/sensors/<device>/asset` with the selected asset's `asset` ID.
+- `POST /manage/sensors/<device>/unlink` queues removal without revoking the factory identity.
 - `POST /manage/sensors/<device>/revoke`.
 
 Factory metadata is limited to 1000 sensors, admitted schemas to 128 definitions,
